@@ -13,6 +13,12 @@ import urllib.request
 from statistics import median
 from datetime import datetime, timezone, timedelta
 
+try:                      # 决策带（2026-12-01 改版）：动作标签 + A/B 互斥路径
+    import verdict as _vmod
+except Exception as _e:   # 缺文件时退回旧版决策带，页面照常发布
+    _vmod = None
+    print("verdict 模块不可用，回退旧版决策带：%s" % _e, file=sys.stderr)
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 SITE = os.path.join(BASE, "site")
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -328,7 +334,12 @@ def zs_stability(bars, k=3, mode="endpoint", max_bi=9):
 
 
 def level_ladder(level, m30, m5):
-    """级别梯：日线 / 30min / 5min 各自最后一个中枢 + 现价相对位置。"""
+    """级别梯：日线 / 30min / 5min 各自最后一个中枢 + 现价相对位置。
+
+    2026-12-01 加 prev：同级别**上一个**中枢（压力/支撑带）。
+    为什么必须加：只给"当前中枢"时，价格突破之后页面只会说"中枢上方 x%"，
+    说不出"已经贴到上面那个中枢的下沿、差 0.33 点"——而后者才是可执行的触发价。
+    """
     close = level["bars"][-1]["c"]
     rows = []
     for nm, lv in (("日线", level), ("30min", m30), ("5min", m5)):
@@ -342,9 +353,21 @@ def level_ladder(level, m30, m5):
             pos, dist = "中枢下方", (z["zd"] / close - 1) * 100
         else:
             pos, dist = "中枢内", 0.0
-        rows.append({"name": nm, "ok": True, "zd": round(z["zd"], 2), "zg": round(z["zg"], 2),
-                     "pos": pos, "dist": round(dist, 2), "nbi": z.get("nbi"),
-                     "start": z["start"][:10], "end": z["end"][:10]})
+        row = {"name": nm, "ok": True, "zd": round(z["zd"], 2), "zg": round(z["zg"], 2),
+               "pos": pos, "dist": round(dist, 2), "nbi": z.get("nbi"),
+               "start": z["start"][:10], "end": z["end"][:10]}
+        if len(lv["zs"]) >= 2:
+            p = lv["zs"][-2]
+            # 上一中枢相对现价：整体在上方＝压力带，整体在下方＝支撑带
+            if p["zd"] > close:
+                prow, pdist = "压力带", (p["zd"] / close - 1) * 100
+            elif p["zg"] < close:
+                prow, pdist = "支撑带", (p["zg"] / close - 1) * 100
+            else:
+                prow, pdist = "含现价", 0.0
+            row.update({"pzd": round(p["zd"], 2), "pzg": round(p["zg"], 2),
+                        "pdist": round(pdist, 2), "ppos": prow})
+        rows.append(row)
     return {"close": round(close, 2), "rows": rows}
 
 
@@ -572,42 +595,123 @@ def judge(level, m30, monthly, m5=None):
     out["stab"] = None if FAST else zs_stability(bars, mode=level.get("mode", "range"), max_bi=level.get("max_bi"))
     out["ladder"] = level_ladder(level, m30, m5)
     out["upgrade"] = upgrade_state(m5, m30)
+    out["verdict"] = verdict_of(out)
+    out["title_struct"] = out.get("title")
+    out["title"] = out["verdict"]["title"]
     out["action"] = action_of(out)
     out["m5_zs"] = m5["zs"] if (m5 and m5["zs"]) else []
     return out
 
 
-def action_of(j):
-    """把「灯 + 级别升级」翻译成一句能执行的动作。黄灯不再只有「等」。
+def _upper_zone(close, zs_list):
+    """现价**上方最近**的中枢（下沿 > close）。没有则返回 None。
 
-    2026-11-28 加：黄灯下三种可行动作分开——
-    ① 日线双背驰买点已现 → 轻仓试探；
-    ② 5min 升级 ≥3 关 → 小级别启动，轻仓试探（止损取 5min 起点）；
-    ③ 其余 → 等底分型 / 中枢内不动。
-    绿灯仍只是「持有 / 回踩加」，本页不给满仓建议。
+    为什么不能直接拿 zs[-2]：价格可能已经站到所有近期中枢之上（科创50 11-30 就是），
+    这时 zs[-2] 在下方，把它当压力带会得出"已进压力带"这种反向结论。
     """
+    cand = [z for z in zs_list if z["zd"] > close]
+    if not cand:
+        return None
+    return min(cand, key=lambda z: z["zd"])
+
+
+def verdict_of(j):
+    """把结构素材压成一句决策：级别 + 结论 + 触发价 + 失效价 + 仓位。
+
+    2026-12-01 新增。动机：旧版「标题（灯的结构描述）」与「动作卡」各自独立生成，
+    会互相打架（11-30 实例：科创50 标题写「上方力度双缩，减仓」，动作卡写「轻仓试探」）。
+    现在两者都从本函数出，方向由 dir 单点决定；main() 里还有一致性闸门兜底。
+
+    旧版另有一个实质错误：把 5min 升级起点价当作「止损」（上证 3455.04 距 3674 是
+    −5.97%，科创50 1156.57 距 1422 是 −18.66%，根本不能当交易止损）。这里改为取
+    30min 当前中枢下沿作失效价，并单独给出 trigger（向上触发）与 add_zone（回踩加仓）。
+    """
+    close = j["close"]
     light = j.get("light")
-    title = j.get("title") or ""
-    pos = j.get("pos")
+    m30 = j.get("m30_zs") or []
+    cur = m30[-1] if m30 else None
     up = j.get("upgrade") or {}
-    done = up.get("done", 0) or 0
     lo = up.get("lo")
+    done = up.get("done") or 0
+    dd = j.get("d_down") or {}
+
+    invalid = round(cur["zd"], 2) if cur else round((j.get("zs") or {}).get("zd", 0), 2)
+    add = round(cur["zg"], 2) if cur else None
+    upper = _upper_zone(close, m30)
+
+    def mk(level, d, act, title, call, size, trigger=None, why=""):
+        return {"level": level, "dir": d, "act": act, "title": title, "call": call, "size": size,
+                "trigger": trigger, "invalidate": invalid, "add_zone": add, "why": why}
+
     if light == "green":
-        return {"k": "持有 / 回踩加", "why": "中枢上方，结构未坏"}
+        return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
+                  "价格在日线中枢上方，结构未坏", "持有；回踩中枢上沿可加", add, "日线中枢上方")
     if light == "red":
-        return {"k": "空仓等", "why": "下跌未减速，或跌破月线中枢"}
-    if "买点已现" in title or "≈一买" in title:
-        return {"k": "轻仓试探（日线≈一买）", "why": "日线下跌双背驰，笔已走完"}
-    if done >= 3:
-        why = "5min 升级 %d/4 关" % done
-        if lo:
-            why += "，止损 %.2f" % lo
-        return {"k": "轻仓试探（小级别启动）", "why": why}
-    if pos == "inside":
-        return {"k": "等方向（中枢内不动）", "why": "价格在中枢内，无买卖点"}
-    if done >= 1:
-        return {"k": "观察：5min 刚起步", "why": "5min 升级 %d/4 关" % done}
-    return {"k": "等底分型确认", "why": "减速不等于背驰"}
+        return mk("日线", "bear", "空仓等", "空仓等，不接",
+                  "下跌未减速，或已跌破月线中枢（大级别一票否决）", "空仓", None, "日线红")
+
+    pieces = []
+    if lo and done >= 3:
+        pieces.append("30min 一买 %.2f 已成立" % lo)
+    if dd and not dd.get("dif_shrink"):
+        pieces.append("日线 DIF 仍创新低、日线一买未成立")
+
+    if upper:
+        gap = upper["zd"] - close
+        pct = gap / close * 100
+        trig = round(upper["zd"], 2)
+        band = "上方中枢（%.2f~%.2f）" % (upper["zd"], upper["zg"])
+        if close >= upper["zd"]:
+            return mk("30min", "bear", "不追（已进压力带）", "已进压力带，不追",
+                      "；".join(pieces + ["已进入" + band]),
+                      "反弹仓 ≤ 趋势仓一半；带内不加，站上 %.2f 才谈升级" % upper["zg"],
+                      round(upper["zg"], 2), "价格已在压力带内")
+        if pct <= 1.0:
+            return mk("30min", "bear", "不追，等回踩 %s" % (("%.0f" % add) if add else "-"),
+                      "贴压力 %.2f，等回踩 %s" % (upper["zd"], ("%.0f" % add) if add else "-"),
+                      "；".join(pieces + ["贴%s下沿 %.2f（差 %.2f 点 / %.2f%%）" % (band, upper["zd"], gap, pct)]),
+                      "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % (add or invalid),
+                      trig, "距%s下沿 %.2f%%" % (band, pct))
+        return mk("30min", "idle", "等回踩 %s" % (("%.0f" % add) if add else "-"),
+                  "中枢上方，距压力 %.2f%%" % pct,
+                  "；".join(pieces + ["距%s下沿 %.2f 还有 %.2f%%" % (band, upper["zd"], pct)]),
+                  "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % (add or invalid),
+                  trig, "距压力还有 %.2f%%" % pct)
+
+    # 上方没有中枢 = 已站上所有近期中枢，中枢在向上移动
+    return mk("30min", "idle", "回踩 %.2f 不破可持有" % (add or invalid),
+              "已站上所有近期中枢",
+              "；".join(pieces + ["上方无参照中枢，30min 中枢已在上移"]),
+              "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破可持有，破 %.2f 撤" % (add or invalid, invalid),
+              None, "上方无参照中枢")
+
+
+def consistency(j):
+    """方向闸门：灯 / 动作 / 触发失效价必须自洽。返回 None 表示一致。"""
+    light = j.get("light")
+    v = j.get("verdict") or {}
+    d = v.get("dir")
+    act = (j.get("action") or {}).get("k", "")
+    if light == "red" and d != "bear":
+        return "红灯却给了 %s 类动作（%s）" % (d, act)
+    if light == "green" and d != "bull":
+        return "绿灯却给了 %s 类动作（%s）" % (d, act)
+    if light == "amber" and d == "bull":
+        return "黄灯却给了买入类动作（%s）" % act
+    if "止损" in act:
+        return "动作里仍出现「止损」字样（%s），应改为失效价字段" % act
+    t, i = v.get("trigger"), v.get("invalidate")
+    if t and i and t <= i:
+        return "触发价 %.2f 不高于失效价 %.2f，区间反了" % (t, i)
+    if v.get("add_zone") and i and v["add_zone"] <= i:
+        return "加仓位 %.2f 低于失效价 %.2f" % (v["add_zone"], i)
+    return None
+
+
+def action_of(j):
+    """兼容入口：动作卡改为从 verdict 派生，避免与标题二次生成后打架。"""
+    v = j.get("verdict") or {}
+    return {"k": v.get("act") or "—", "why": v.get("why") or ""}
 
 
 def light_of_levels(level, dz, pos, dd, mz, monthly_ok, monthly_pos="内"):
@@ -959,7 +1063,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     rows_res.append(("MA20", j["ma20"]))
     if j.get("sell3"):
         rows_res.append(("三卖 / 第一次反弹高点", j["sell3"]))
-    rows_res.append(("日线中枢下沿", dz["zd"]))
+    # 日线中枢下沿已由「级别梯」给出，这里不再重复（2026-12-01）
     if fib.get("r618"):
         rows_sup.append(("0.618 回撤", fib["r618"]))
     if mz and mz.get("zg"):
@@ -1050,24 +1154,47 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                       '动手前先看这里的日期。</div></div>' % (fresh.get("last"), fresh.get("want"), fresh.get("lag")))
 
     lad = j.get("ladder") or {}
+    upg = j.get("upgrade") or {}
+    upg_pill = ""
+    if upg:
+        upg_pill = (' <span class="pill %s">5min 升级 %d/4 · 起点 %.2f</span>'
+                    % ("p-green" if upg.get("done", 0) >= 4 else "p-amber", upg.get("done", 0),
+                       upg.get("lo") or 0))
     lad_rows = ""
     for r in lad.get("rows", []):
         if not r.get("ok"):
             lad_rows += '<tr><td>%s</td><td colspan="3" class="n">结构不足</td></tr>' % r["name"]
             continue
-        need = "需涨" if r["pos"] == "中枢下方" else ("需跌" if r["pos"] == "中枢上方" else "")
-        lad_rows += ('<tr><td>%s</td><td class="n">%.2f~%.2f</td><td>%s</td>'
-                     '<td class="n">%s %+.1f%%</td></tr>'
-                     % (r["name"], r["zd"], r["zg"], r["pos"], need, r["dist"]))
-    ladder_html = ('<div class="card"><h2>级别梯 <span class="pill p-grey">现价 %.2f</span></h2>'
-                   '<table><tr><th>级别</th><th class="n">最后中枢</th><th>位置</th>'
-                   '<th class="n">距最近边界</th></tr>%s</table>'
+        need = ""
+        if r["pos"] == "中枢下方":
+            pos_txt = "中枢下方 %.1f%%" % abs(r["dist"])
+        elif r["pos"] == "中枢上方":
+            pos_txt = "中枢上方 +%.1f%%" % abs(r["dist"])
+        else:
+            pos_txt = "中枢内"
+        # 上方中枢只在 3% 内才有"压力带"意义；更远的当参照物会误导（2026-12-01）
+        if r.get("pzd") is not None and abs(r.get("pdist", 999)) <= 3.0:
+            pz = "%.2f~%.2f<br><span style=\"font-size:11px;color:#8a919c\">%s 需涨 %.2f%%</span>" % (
+                r["pzd"], r["pzg"], r.get("ppos", ""), abs(r.get("pdist", 0)))
+        elif r.get("pzd") is not None:
+            pz = '<span style="color:#9a9aa0">远端 %.2f~%.2f（%+.1f%%）</span>' % (
+                r["pzd"], r["pzg"], -abs(r.get("pdist", 0)))
+        else:
+            pz = '<span style="color:#9a9aa0">—</span>'
+        lad_rows += ('<tr><td>%s</td><td class="n">%.2f~%.2f</td>'
+                     '<td class="n">%s</td><td class="n">%s</td></tr>'
+                     % (r["name"], r["zd"], r["zg"], pos_txt, pz))
+    ladder_html = ('<div class="card"><h2>级别梯 <span class="pill p-grey">现价 %.2f</span>%s</h2>'
+                   '<table><tr><th>级别</th><th class="n">最后中枢</th>'
+                   '<th class="n">位置/距边界</th><th class="n">上方中枢（压力带）</th></tr>%s</table>'
                    '<div style="font-size:11.5px;color:#9a9aa0;margin-top:8px">'
                    '大级别定方向、小级别定动作。日线中枢只用来判“结构坏没坏”，'
-                   '能不能动手看 5min / 30min。</div><!--GAP--></div>' % (lad.get("close", j["close"]), lad_rows))
+                   '能不能动手看 30min / 5min；上方中枢就是压力带下沿／上沿。</div><!--GAP--></div>'
+                   % (lad.get("close", j["close"]), upg_pill, lad_rows))
 
-    upg = j.get("upgrade")
+    # 「级别升级状态机」独立卡已并入级别梯（2026-12-01 合并，四关明细见页脚口径说明）
     upg_rows = ""
+    upg_html = ""
     if upg:
         for s in upg["steps"]:
             upg_rows += ('<tr><td>%s</td><td><span class="pill %s">%s</span></td><td>%s</td></tr>'
@@ -1109,8 +1236,8 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                            "中枢起点变了" if r.get("new")
                            else "%+.2f / %+.2f" % (r.get("dzd") or 0, r.get("dzg") or 0))
                         for r in stab["rows"])
-        stab_html = ('<div class="card"><h2>中枢稳定性自检 '
-                     '<span class="pill %s">最大漂移 %.2f 点</span></h2>'
+        stab_html = ('<details class="card"><summary>中枢稳定性自检（点开；中枢已结束时必为 0，属正常）</summary>'
+                     '<div style="margin-top:10px">'
                      '<div class="line" style="margin:0 0 10px">当前日线中枢 <b>%.2f~%.2f</b>，'
                      '结束于 <b>%s</b>（距今 %d 根 K 线）。中枢若已结束多日，边界自然不会漂移；'
                      '真正要盯的是它还在延伸时会不会被尾部数据带跑。</div>'
@@ -1118,15 +1245,12 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                      '<th class="n">下沿/上沿漂移</th></tr>%s</table>'
                      '<div style="font-size:11.5px;color:#9a9aa0;margin-top:8px">'
                      '同一段行情少用最后几根 K 线重算，中枢边界应当基本不动。'
-                     '漂移超过 5 点，说明边界依赖尾部数据，触发价要打折看。</div></div>'
-                     % ("p-red" if stab["unstable"] else "p-green", stab["drift"],
-                        stab["zd"], stab["zg"], stab.get("end", ""), stab.get("bars_since_end", 0), srows))
+                     '漂移超过 5 点，说明边界依赖尾部数据，触发价要打折看。</div></div></details>'
+                     % (stab["zd"], stab["zg"], stab.get("end", ""), stab.get("bars_since_end", 0), srows))
 
     return """%(fresh)s<div class="verdict %(light)s">
-  <div class="tag">今 日 信 号</div>
-  <div class="big">%(title)s</div>
+  <div class="tag">结 构 说 明</div>
   <div class="line">%(line)s</div>
-  <div class="act"><b>动作｜%(act)s</b><span class="why">%(why)s</span></div>
 </div>
 <div class="card">
   <h2>结构状态</h2>
@@ -1134,33 +1258,23 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
   <div class="kv"><span class="k">三买 / 三卖</span><span class="v">%(retest)s</span></div>
   <div class="kv"><span class="k">同向笔力度（背驰近似）</span><span class="v"><span class="pill %(dcls)s">%(dtxt)s</span></span></div>
   <div class="kv"><span class="k">%(llk)s</span><span class="v">%(ll)s</span></div>
-  <div class="kv"><span class="k">30 分钟</span><span class="v">%(m30)s</span></div>
   <div class="kv"><span class="k">量价配合</span><span class="v">%(vol)s</span></div>
   <div class="kv"><span class="k">月线（大级别）</span><span class="v">%(month)s</span></div>
 </div>
 %(ladder)s
-%(upg)s
 %(stab)s
+<details class="card"><summary>风控提示（原文规则，点开）</summary><div style="margin-top:10px">%(risk)s</div></details>
 <div class="card">
-  <h2>风控提示（原文规则）</h2>
-  %(risk)s
-</div>
-<div class="card">
-  <h2>关键位</h2>
+  <h2>关键位 <span class="pill p-grey">仅在缠论位之外补三个参考点</span></h2>
   <table><tr><th>压力</th><th class="n">点位</th></tr>%(res)s</table>
   <table style="margin-top:8px"><tr><th>支撑</th><th class="n">点位</th></tr>%(sup)s</table>
-</div>
-<div class="card">
-  <h2>出现什么才动手</h2>
-  <table><tr><th>如果出现</th><th>对应动作</th></tr>%(conds)s</table>
 </div>
 <div class="card">
   <h2>日线结构图 <span class="pill p-grey">蓝线=笔 橙框=中枢</span></h2>
   <img src="%(chart)s" loading="lazy" alt="结构图">
 </div>
-<div class="card">
-  <h2>信号灯走查回测 <span class="pill p-grey">以当日收盘计</span></h2>
-  <table>
+<details class="card"><summary>信号灯走查回测（点开，本站自检，不是择时指标）</summary>
+  <table style="margin-top:10px">
     <tr><th>信号状态</th><th class="n">样本</th><th class="n">5日</th><th class="n">10日</th><th class="n">20日</th><th class="n">5日胜率</th><th class="n">20日回撤</th></tr>
     %(bt)s
   </table>
@@ -1173,11 +1287,10 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     ⚠ 这张表是对本站自己的检验：<b>信号灯本身没有稳定的边际</b>（有的指数上红灯之后反而是涨的）。
     所以请把它当“状态描述”，不要当择时指标；真正有信息量的是三卖/中枢下沿这些结构位，以及上面的风控规则。
   </div>
-</div>
-<div class="card">
-  <h2>最近 8 次收盘结论</h2>
-  <table><tr><th>日期</th><th class="n">收盘</th><th>结论</th></tr>%(hist)s</table>
-</div>
+</details>
+<details class="card"><summary>最近 8 次收盘结论（点开）</summary>
+  <table style="margin-top:10px"><tr><th>日期</th><th class="n">收盘</th><th>结论</th></tr>%(hist)s</table>
+</details>
 <details class="card"><summary>口径 vs 原文（点开核对）</summary><div style="margin-top:10px">%(src)s</div></details>
 """ % {
         "light": j["light"], "title": j["title"], "line": j["line"],
@@ -1237,7 +1350,8 @@ def main():
         draw_chart(level, os.path.join(SITE, chart), levels=levels)
 
         rows = hist_all.get(sym, [])
-        row = {"date": j["date"], "close": round(j["close"], 2), "light": j["light"], "title": j["title"]}
+        row = {"date": j["date"], "close": round(j["close"], 2), "light": j["light"],
+               "title": j.get("title_struct") or j["title"]}
         rows = [h for h in rows if h.get("date") != row["date"]] + [row]
         hist_all[sym] = rows[-60:]
 
@@ -1251,7 +1365,10 @@ def main():
         if (upg.get("done") or 0) >= 3:
             alerts.append("%s %d/4 关（起点 %.2f）" % (name, upg["done"], upg.get("lo") or 0))
         brief[sym] = {"name": name, "date": j["date"], "close": round(j["close"], 2),
-                      "light": j["light"], "title": j["title"], "line": j["line"],
+                      "light": j["light"], "title": j["title"],
+                      "title_struct": j.get("title_struct") or j["title"],
+                      "verdict": j.get("verdict") or {},
+                      "line": j["line"],
                       "action": j.get("action") or {},
                       "pos": j["pos"], "zs": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in j["zs"].items()},
                       "sell3": j["sell3"], "buy3": j["buy3"], "retest_n": j["retest_n"],
@@ -1271,14 +1388,40 @@ def main():
               file=sys.stderr)
         return
 
+    # 方向自洽闸门（2026-12-01）：标题/动作/灯/触发失效价不自洽就不发布。
+    # 旧版出过"科创50 标题写减仓、动作卡写轻仓试探"这种同一张卡片内互斥的情况，
+    # 那种输出比没有输出更糟——用户得先决定信哪一半才能动。
+    bad = [(v.get("name", k), why) for k, v in brief.items()
+           for why in [consistency(v)] if why]
+    if bad and os.environ.get("CHAN_ALLOW_CONFLICT") != "1":
+        print("方向不自洽（%s），本轮不发布，保留上一版。"
+              % "；".join("%s：%s" % (n, w) for n, w in bad), file=sys.stderr)
+        return
     json.dump(hist_all, open(hpath, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     json.dump(brief, open(os.path.join(SITE, "data.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     html = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f4f5f7"><title>指数缠论看板</title><style>__CSS__</style></head><body>
+<meta name="theme-color" content="#f4f5f7"><title>指数缠论看板</title><style>__CSS__</style>
+<style>
+.vband{margin:10px 0 4px;border-radius:12px;overflow:hidden;border:1px solid #e3e5ea;background:#fff}
+.vband h3{margin:0;padding:9px 13px;font-size:13px;font-weight:600;color:#5b6270;background:#f7f8fa;border-bottom:1px solid #eef0f3}
+.vrow{display:flex;gap:10px;align-items:flex-start;padding:11px 13px;border-top:1px solid #f1f2f5;flex-wrap:wrap}
+.vrow:first-of-type{border-top:0}
+.vname{font-weight:700;font-size:14px;min-width:74px;color:#23262d}
+.vmain{flex:1 1 320px;font-size:13.5px;line-height:1.55;color:#23262d}
+.vmain b{color:#111}
+.vchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px}
+.vchip{font-size:12px;padding:2px 8px;border-radius:999px;background:#f2f4f7;color:#4b5260;white-space:nowrap}
+.vchip.trig{background:#eef4ff;color:#1e4fa8}
+.vchip.inv{background:#fdeeee;color:#a32727}
+.vchip.addz{background:#eefaf1;color:#1c6b3a}
+.vchip.size{background:#fff6e5;color:#8a5a10}
+.bbar{padding:8px 13px;font-size:12.5px;background:#fdeeee;color:#a32727;border-bottom:1px solid #f3d8d8}
+</style></head><body>
 <h1>指数缠论看板</h1>
 <div class="sub">上证指数 · 创业板指 · 科创50　生成 __GEN__</div>
+__VERDICT__
 <div class="tabs">__TABS__</div>
 __ALERT__
 __PANELS__
@@ -1300,13 +1443,38 @@ document.querySelectorAll('.tab').forEach(function(b){
 });
 </script>
 </body></html>"""
+    # 顶部 5min 启动横幅已取消（2026-12-01）：关数并入「级别梯」表头，避免与顶部决策带抢注意力。
     alert_html = ""
-    if alerts:
-        alert_html = ('<div class="alert"><b>5min 级别启动：%s</b><br>'
-                      '四关＝5min 向上笔 / 5min 向上段 / 回踩不破 / 30min 中枢；'
-                      '3 关＝可轻仓试探（止损取 5min 起点），4 关＝结构升级、才谈加仓。</div>'
-                      % "；".join(alerts))
-    html = (html.replace("__CSS__", CSS).replace("__GEN__", gen_at)
+
+    # 顶部「一句话」带（2026-12-01 改版）：动作标签 + 级别 + A/B 互斥路径 + 仓位。
+    # 旧版三颗并列 chip（触发/加仓/失效）把突破剧本和回落剧本压成一行：站上触发位之后
+    # 还要等跌回加仓位，实际是「突破失败」才成立，用户按它执行会崩。详见 verdict.py 头注释。
+    items = []
+    data_date = ""
+    for k, v in brief.items():
+        vd = v.get("verdict") or {}
+        if not vd.get("title"):
+            continue
+        data_date = data_date or (v.get("date") or "")
+        pos = "日线中枢内" if v.get("pos") == "inside" else "日线上方"
+        items.append({"name": v["name"], "price": v["close"],
+                      "trig": vd.get("trigger"), "sup": vd.get("add_zone"),
+                      "inv": vd.get("invalidate"), "act": vd.get("act"),
+                      "size": vd.get("size"),
+                      "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
+    if _vmod and items:
+        verdict_html = _vmod.render_band(items, data_date, gen_at)
+        css_extra = _vmod.CSS
+    else:
+        vrows = ['<div class="vrow"><div class="vname">%s<span class="px" style="display:block;'
+                 'font-weight:400;font-size:12px;color:#7a828f">%.2f</span></div>'
+                 '<div class="vmain"><b>%s</b></div></div>' % (it["name"], it["price"], it["say"])
+                 for it in items]
+        verdict_html = ('<div class="vband"><h3>今天只看这一行</h3>%s</div>' % "".join(vrows)) if vrows else ""
+        css_extra = ""
+
+    html = (html.replace("__CSS__", CSS + css_extra).replace("__GEN__", gen_at)
+            .replace("__VERDICT__", verdict_html)
             .replace("__TABS__", "".join(tabs)).replace("__ALERT__", alert_html)
             .replace("__PANELS__", "".join(panels)))
     with open(os.path.join(SITE, "index.html"), "w", encoding="utf-8", newline="\n") as f:
