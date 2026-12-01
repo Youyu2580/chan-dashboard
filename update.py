@@ -1002,6 +1002,31 @@ img{width:100%;border-radius:10px;display:block}
 details{font-size:13px;color:#5a5a5e}
 summary{cursor:pointer;color:#3a3a3c;font-weight:600;font-size:14px}
 .foot{font-size:11.5px;color:#9a9aa0;margin-top:16px;line-height:1.7}
+
+/* 窄屏（2026-12-01）：手机上「看不完整」的根因是 .vchip 的 white-space:nowrap +
+   .vband 的 overflow:hidden——长句被裁在卡片右边缘，同时把页面撑出横向滚动。
+   这里统一放开换行，并把表格/字号压到 360px 能装下。 */
+img{max-width:100%;height:auto}
+@media (max-width:480px){
+  body{padding:10px 10px 28px;line-height:1.55}
+  h1{font-size:17px}
+  .sub{font-size:11.5px}
+  .card{padding:12px;border-radius:12px}
+  .verdict{padding:13px}
+  .verdict .big{font-size:18px;line-height:1.35}
+  .verdict .line{font-size:12.5px}
+  .tabs{gap:6px;margin-top:10px}
+  .tab{font-size:12px;padding:8px 2px}
+  .tab .px{font-size:11px}
+  table{font-size:11.5px}
+  th{font-size:11px}
+  th,td{padding:5px 2px}
+  td.n{white-space:normal;word-break:break-all;letter-spacing:-.2px}
+  .kv{font-size:13px;gap:6px;padding:7px 0}
+  .kv .k{white-space:normal}
+  .pill{font-size:11px}
+  .rule,.risk{font-size:12px}
+}
 """
 
 SOURCE_TABLE = """
@@ -1401,7 +1426,7 @@ def main():
     json.dump(brief, open(os.path.join(SITE, "data.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     html = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes,viewport-fit=cover">
 <meta name="theme-color" content="#f4f5f7"><title>指数缠论看板</title><style>__CSS__</style>
 <style>
 .vband{margin:10px 0 4px;border-radius:12px;overflow:hidden;border:1px solid #e3e5ea;background:#fff}
@@ -1412,7 +1437,8 @@ def main():
 .vmain{flex:1 1 320px;font-size:13.5px;line-height:1.55;color:#23262d}
 .vmain b{color:#111}
 .vchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px}
-.vchip{font-size:12px;padding:2px 8px;border-radius:999px;background:#f2f4f7;color:#4b5260;white-space:nowrap}
+.vchip{font-size:12px;padding:2px 8px;border-radius:10px;background:#f2f4f7;color:#4b5260;
+       white-space:normal;word-break:break-word;line-height:1.45}
 .vchip.trig{background:#eef4ff;color:#1e4fa8}
 .vchip.inv{background:#fdeeee;color:#a32727}
 .vchip.addz{background:#eefaf1;color:#1c6b3a}
