@@ -2,8 +2,8 @@ name: daily
 
 on:
   schedule:
-    # UTC 07:35 / 08:35 = 北京 15:35 / 16:35（收盘后两次，防 GitHub 定时延迟）
-    - cron: "35 7,8 * * 1-5"
+    # 北京时间 15:05–22:35 每 30 分钟一趟（UTC 07:05–14:35）：GitHub 定时任务会延迟甚至整轮丢跑，多放触发点，任一趟成功即发布。
+    - cron: "5,35 7-14 * * 1-5"
   workflow_dispatch:
 
 permissions:
