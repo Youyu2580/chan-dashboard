@@ -24,6 +24,20 @@ CSS = """
 .vlvl{font-size:11.5px;color:#7a828f}
 .vnote{font-size:11.5px;color:#9a9aa0;margin-top:5px;line-height:1.5}
 .vhd{float:right;font-weight:400;font-size:11.5px;color:#9a9aa0;padding-top:2px}
+/* 决策带里的长句必须能折行：nowrap + .vband{overflow:hidden} 会在手机右边缘直接裁掉 */
+.vchip{white-space:normal;word-break:break-word;border-radius:10px;line-height:1.45}
+@media (max-width:480px){
+  .vband h3{font-size:12.5px;padding:8px 11px}
+  .vhd{float:none;display:block;padding-top:3px}
+  .vrow{gap:2px;padding:10px 11px}
+  .vname{min-width:0;width:100%;font-size:13.5px}
+  .vname .px{display:inline !important;font-size:12px !important;margin-left:6px}
+  .vmain{flex:1 1 100%;font-size:13px}
+  .vact{font-size:11.5px;margin-right:5px}
+  .vlvl{font-size:11px}
+  .vchip{font-size:11.5px;padding:3px 8px}
+  .vnote{font-size:11px}
+}
 """
 
 
