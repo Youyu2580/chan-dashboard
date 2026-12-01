@@ -29,8 +29,8 @@ jobs:
           try:
               with urllib.request.urlopen(url, timeout=20) as r:
                   d = json.loads(r.read().decode())
-                            dates = [v.get("date") for v in d.values() if isinstance(v, dict)]
-              fresh = bool(dates) and all(x == today for x in dates)
+              dates = [v.get("date") for v in d.values() if isinstance(v, dict)]
+    fresh = bool(dates) and all(x == today for x in dates)
           except Exception as e:
               print("read error:", e)
               fresh = False
