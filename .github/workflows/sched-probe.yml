@@ -1,0 +1,14 @@
+name: sched-probe
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "probe at $(date -u +%FT%TZ) event=${{ github.event_name }}"
