@@ -669,7 +669,10 @@ def verdict_of(j):
             dzg = (j.get("zs") or {}).get("zg") or cur["zd"]
             g_inv = round(min(cur["zd"] * 0.997, dzg), 2)
             g_trig = round(cur["zg"], 2)
-            if upper and upper["zd"] < g_trig:
+            # 2026-12-04：上方中枢下沿必须 >= 当前 30min 上沿才算"上方"。
+            # 旧逻辑取 min(当前上沿, 上方下沿)，会把旧中枢下沿（科创 1389.99）当成
+            # 突破位，可它落在当前中枢（1375.51~1414.90）内部——站上它仍在中枢里。
+            if upper and upper["zd"] >= g_trig:
                 g_trig = round(upper["zd"], 2)
             return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                       "价格在日线中枢上方，结构未坏；30min 中枢 %.2f~%.2f" % (cur["zd"], cur["zg"]),
@@ -719,6 +722,12 @@ def verdict_of(j):
             act = "等站上 %.2f" % trig
             ttl = "距上方中枢 %.2f%%（未到）" % pct
             size = "站上 %.2f 收盘才加 1/3；站不上就在中枢内不动" % trig
+        # 2026-12-04：现价贴着当前 30min 中枢下沿（≤0.5%）时，动作行必须给近端风险。
+        # 否则"等站上 2548"离现价 3.39%，用户看不到脚下 2459.68 才是明天要守的线。
+        if invalid and close <= invalid * 1.005:
+            act = "贴下沿：收盘破 %.2f 空仓等" % invalid
+            ttl = "贴 30min 下沿 %.2f（差 %.2f%%）" % (invalid, (close / invalid - 1) * 100)
+            size = "收盘破 %.2f 不接；站上 %.2f 才加 1/3" % (invalid, trig)
         return mk("30min", "idle", act, ttl,
                   "；".join(pieces + ["距%s下沿 %.2f 还有 %.2f%%" % (band, upper["zd"], pct)]),
                   size, trig, "距压力还有 %.2f%%" % pct)
