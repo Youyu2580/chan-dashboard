@@ -1,0 +1,17 @@
+name: cf-test
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: call worker
+        run: |
+          echo "--- root ---"
+          curl -sS -m 30 -w "\nHTTP %{http_code}\n" "https://dsh-dashboard-cron.youyu2580.workers.dev/" || true
+          echo "--- run ---"
+          curl -sS -m 60 -w "\nHTTP %{http_code}\n" "https://dsh-dashboard-cron.youyu2580.workers.dev/?run=1" || true
