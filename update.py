@@ -357,16 +357,20 @@ def level_ladder(level, m30, m5):
                "pos": pos, "dist": round(dist, 2), "nbi": z.get("nbi"),
                "start": z["start"][:10], "end": z["end"][:10]}
         if len(lv["zs"]) >= 2:
-            p = lv["zs"][-2]
-            # 上一中枢相对现价：整体在上方＝压力带，整体在下方＝支撑带
-            if p["zd"] > close:
-                prow, pdist = "压力带", (p["zd"] / close - 1) * 100
-            elif p["zg"] < close:
-                prow, pdist = "支撑带", (p["zg"] / close - 1) * 100
-            else:
-                prow, pdist = "含现价", 0.0
-            row.update({"pzd": round(p["zd"], 2), "pzg": round(p["zg"], 2),
-                        "pdist": round(pdist, 2), "ppos": prow})
+            # 2026-12-03：跳过宽度过窄的退化中枢（上证 5min 曾出现 3604.91~3604.92，
+            # 宽度 0.01 点，纯噪声），否则会被当"支撑带"展示。
+            prevs = [x for x in lv["zs"][:-1] if (x["zg"] - x["zd"]) >= close * 0.001]
+            if prevs:
+                p = prevs[-1]
+                # 上一中枢相对现价：整体在上方＝压力带，整体在下方＝支撑带
+                if p["zd"] > close:
+                    prow, pdist = "压力带", (p["zd"] / close - 1) * 100
+                elif p["zg"] < close:
+                    prow, pdist = "支撑带", (p["zg"] / close - 1) * 100
+                else:
+                    prow, pdist = "含现价", 0.0
+                row.update({"pzd": round(p["zd"], 2), "pzg": round(p["zg"], 2),
+                            "pdist": round(pdist, 2), "ppos": prow})
         rows.append(row)
     return {"close": round(close, 2), "rows": rows}
 
@@ -486,15 +490,28 @@ def leg_state(level, direction):
     sign = -1 if direction == "down" else 1
     aa = hist_area(level["hist"], a["s"], a["e"], sign)
     ab = hist_area(level["hist"], b["s"], b["e"], sign)
+    na, nb = max(1, a["e"] - a["s"] + 1), max(1, b["e"] - b["s"] + 1)
+    # 同号柱根数：区间内几乎没有绿柱/红柱时，"面积缩小"是假象（DIF 已深负金叉）。
+    # 2026-12-03：创业板本段 11 根只有 1 根绿柱，旧版却写"绿柱面积缩小 99%"。
+    ha = [x for x in level["hist"][a["s"]:a["e"] + 1] if (x > 0) == (sign > 0)]
+    hb = [x for x in level["hist"][b["s"]:b["e"] + 1] if (x > 0) == (sign > 0)]
     da = min(level["dif"][a["s"]:a["e"] + 1]) if direction == "down" else max(level["dif"][a["s"]:a["e"] + 1])
     db = min(level["dif"][b["s"]:b["e"] + 1]) if direction == "down" else max(level["dif"][b["s"]:b["e"] + 1])
     new_ext = (b["ext"] < a["ext"]) if direction == "down" else (b["ext"] > a["ext"])
+    # 2026-12-03：面积按段长归一化，且同号柱少于 3 根时比较不可用（不再判"缩"）。
+    area_valid = len(ha) >= 3 and len(hb) >= 3
+    area_shrink = area_valid and (abs(ab) / nb) < (abs(aa) / na) * 0.85
+    # 2026-12-03：DIF 方向按语义修正。down 段低点抬高=衰减；up 段高点降低=衰减。
+    # 旧版统一用 abs()，把 up 段"DIF 抬高（动能增强）"误判成"力度双缩"（科创50 连挂 4 天减仓）。
+    dif_shrink = (db > da) if direction == "down" else (db < da)
     return {"area_prev": round(aa, 1), "area_last": round(ab, 1),
+            "area_prev_n": len(ha), "area_last_n": len(hb), "area_valid": area_valid,
             "dif_prev": round(da, 2), "dif_last": round(db, 2),
             "ext_prev": round(a["ext"], 2), "ext_last": round(b["ext"], 2),
+            "seg_sp": round(b["sp"], 2), "seg_bars": nb,
             "new_extreme": new_ext,
-            "area_shrink": abs(ab) < abs(aa) * 0.85,
-            "dif_shrink": abs(db) < abs(da),
+            "area_shrink": area_shrink,
+            "dif_shrink": dif_shrink,
             "ongoing": b["ongoing"]}
 
 
@@ -639,11 +656,22 @@ def verdict_of(j):
     add = round(cur["zg"], 2) if cur else None
     upper = _upper_zone(close, m30)
 
-    def mk(level, d, act, title, call, size, trigger=None, why=""):
+    def mk(level, d, act, title, call, size, trigger=None, why="", inv=None, addz=None):
         return {"level": level, "dir": d, "act": act, "title": title, "call": call, "size": size,
-                "trigger": trigger, "invalidate": invalid, "add_zone": add, "why": why}
+                "trigger": trigger,
+                "invalidate": invalid if inv is None else inv,
+                "add_zone": add if addz is None else addz, "why": why}
 
     if light == "green":
+        # 2026-12-03：绿分支的失效价改取日线中枢上沿（低于 30min 下沿），
+        # 回踩加仓价取 30min 中枢下沿；旧版把 30min 上沿当回踩位，价格在现价上方 2.3%，不是回踩。
+        if cur:
+            dzg = (j.get("zs") or {}).get("zg") or cur["zd"]
+            g_inv = round(min(cur["zd"] * 0.997, dzg), 2)
+            return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
+                      "价格在日线中枢上方，结构未坏；30min 中枢 %.2f~%.2f" % (cur["zd"], cur["zg"]),
+                      "持有；回踩 %.2f 不破可加，收盘破 %.2f 撤" % (cur["zd"], g_inv),
+                      round(cur["zg"], 2), "日线中枢上方", inv=g_inv)
         return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                   "价格在日线中枢上方，结构未坏", "持有；回踩中枢上沿可加", add, "日线中枢上方")
     if light == "red":
@@ -667,16 +695,30 @@ def verdict_of(j):
                       "反弹仓 ≤ 趋势仓一半；带内不加，站上 %.2f 才谈升级" % upper["zg"],
                       round(upper["zg"], 2), "价格已在压力带内")
         if pct <= 1.0:
-            return mk("30min", "bear", "不追，等回踩 %s" % (("%.0f" % add) if add else "-"),
-                      "贴压力 %.2f，等回踩 %s" % (upper["zd"], ("%.0f" % add) if add else "-"),
+            # 2026-12-03：动作按"加仓位在现价哪一侧"生成。旧版一律写"等回踩 add"，
+            # 但贴压力时 add（30min 中枢上沿）在现价上方，不是回踩位。
+            if add and add < close:
+                act = "不追，等回踩 %.0f" % add
+                ttl = "贴压力 %.2f，等回踩 %.0f" % (upper["zd"], add)
+                size = "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % add
+            else:
+                act = "不追，等站上 %.2f" % trig
+                ttl = "贴压力 %.2f，等站上" % upper["zd"]
+                size = "反弹仓 ≤ 趋势仓一半；收盘站上 %.2f 才加 1/3" % trig
+            return mk("30min", "bear", act, ttl,
                       "；".join(pieces + ["贴%s下沿 %.2f（差 %.2f 点 / %.2f%%）" % (band, upper["zd"], gap, pct)]),
-                      "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % (add or invalid),
-                      trig, "距%s下沿 %.2f%%" % (band, pct))
-        return mk("30min", "idle", "等回踩 %s" % (("%.0f" % add) if add else "-"),
-                  "中枢上方，距压力 %.2f%%" % pct,
+                      size, trig, "距%s下沿 %.2f%%" % (band, pct))
+        if add and add < close:
+            act = "等回踩 %.0f" % add
+            ttl = "距上方中枢 %.2f%%" % pct
+            size = "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % add
+        else:
+            act = "等站上 %.2f" % trig
+            ttl = "距上方中枢 %.2f%%（未到）" % pct
+            size = "站上 %.2f 收盘才加 1/3；站不上就在中枢内不动" % trig
+        return mk("30min", "idle", act, ttl,
                   "；".join(pieces + ["距%s下沿 %.2f 还有 %.2f%%" % (band, upper["zd"], pct)]),
-                  "反弹仓 ≤ 趋势仓一半；回踩 %.2f 不破才加" % (add or invalid),
-                  trig, "距压力还有 %.2f%%" % pct)
+                  size, trig, "距压力还有 %.2f%%" % pct)
 
     # 上方没有中枢 = 已站上所有近期中枢，中枢在向上移动
     return mk("30min", "idle", "回踩 %.2f 不破可持有" % (add or invalid),
@@ -766,15 +808,22 @@ def narrative(j, level):
     s += "。"
     dd = j["d_down"]
     if dd:
-        s += "本轮下跌 %.0f→%.0f：" % (dd["ext_prev"], dd["ext_last"])
-        if dd["new_extreme"] and dd["dif_shrink"] and dd["area_shrink"]:
-            s += "价新低、DIF 抬高（%.1f→%.1f）、绿柱面积缩小" % (dd["dif_prev"], dd["dif_last"])
-        elif dd["new_extreme"] and dd["dif_shrink"]:
-            s += "价新低但 DIF 抬高（%.1f→%.1f）" % (dd["dif_prev"], dd["dif_last"])
-        elif dd["new_extreme"]:
-            s += "价新低、DIF 也走低（%.1f→%.1f），力度没减弱" % (dd["dif_prev"], dd["dif_last"])
+        # 2026-12-03：起点用本段起点（seg_sp），不再拿上一段低点当"本轮起点"。
+        # 旧文案"本轮下跌 3574→3455"会让读者以为本段从 3574 开跌；科创50 更写成 1132→1157（上升）。
+        sp = dd.get("seg_sp", dd["ext_prev"])
+        if dd["new_extreme"]:
+            s += "本段下跌 %.0f→%.0f（前低 %.0f）：" % (sp, dd["ext_last"], dd["ext_prev"])
+            if dd["dif_shrink"] and dd["area_shrink"]:
+                s += "价新低、DIF 抬高（%.1f→%.1f）、绿柱面积缩小" % (dd["dif_prev"], dd["dif_last"])
+            elif dd["dif_shrink"]:
+                s += "价新低、DIF 抬高（%.1f→%.1f），面积未缩（背驰待确认）" % (dd["dif_prev"], dd["dif_last"])
+            elif dd["area_shrink"]:
+                s += "价新低、绿柱面积缩小但 DIF 仍走低（%.1f→%.1f，减速待确认）" % (dd["dif_prev"], dd["dif_last"])
+            else:
+                s += "价新低、DIF 与面积都没缩（%.1f→%.1f，比前段更猛）" % (dd["dif_prev"], dd["dif_last"])
         else:
-            s += "还没跌破前低 %.2f" % dd["ext_prev"]
+            s += "本段下跌 %.0f→%.0f，未破前低 %.0f：" % (sp, dd["ext_last"], dd["ext_prev"])
+            s += "DIF 抬高（%.1f→%.1f）" % (dd["dif_prev"], dd["dif_last"]) if dd["dif_shrink"] else "DIF 也走低（%.1f→%.1f）" % (dd["dif_prev"], dd["dif_last"])
         s += "；这一笔还没走完。" if dd["ongoing"] else "；这一笔已走完。"
     if j["m30_zs"]:
         z = j["m30_zs"][-1]
@@ -1085,16 +1134,33 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
         dcls, dtxt = "p-grey", "未跌破前低"
 
     rows_res, rows_sup = [], []
-    rows_res.append(("MA20", j["ma20"]))
+    _c = j["close"]
+
+    def _side(label, val):
+        # 2026-12-03：关键位按现价分侧。旧版把 MA20 无条件挂"压力"，
+        # 三个指数 MA20 全在现价下方；创业板还把高于现价的月线中枢上沿/0.618 挂"支撑"。
+        if val is None:
+            return
+        (rows_res if val >= _c else rows_sup).append((label, val))
+
+    _side("MA20", j["ma20"])
     if j.get("sell3"):
-        rows_res.append(("三卖 / 第一次反弹高点", j["sell3"]))
-    # 日线中枢下沿已由「级别梯」给出，这里不再重复（2026-12-01）
+        _side("三卖 / 第一次反弹高点", j["sell3"])
     if fib.get("r618"):
-        rows_sup.append(("0.618 回撤", fib["r618"]))
+        _side("0.618 回撤", fib["r618"])
     if mz and mz.get("zg"):
-        rows_sup.append(("月线中枢上沿", mz["zg"]))
+        _side("月线中枢上沿", mz["zg"])
     if fib.get("r786"):
-        rows_sup.append(("0.786 回撤", fib["r786"]))
+        _side("0.786 回撤", fib["r786"])
+    # 日线中枢上/下沿补一个参照（与级别梯的"最后中枢"同值，但分侧后不再方向错乱）
+    if dz.get("zg") and dz["zg"] >= _c:
+        rows_res.append(("日线中枢上沿", dz["zg"]))
+    if dz.get("zd") and dz["zd"] < _c:
+        rows_sup.append(("日线中枢下沿", dz["zd"]))
+    # 上方最近 30min 中枢下沿（≤3% 内）＝决策带里的触发价，给关键位一个上方参照
+    _up = _upper_zone(_c, j.get("m30_zs") or [])
+    if _up and (_up["zd"] - _c) / _c <= 0.03:
+        rows_res.append(("30min 上方中枢下沿", _up["zd"]))
     rows_res.sort(key=lambda x: x[1])
     rows_sup.sort(key=lambda x: -x[1])
 
@@ -1191,15 +1257,17 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
             lad_rows += '<tr><td>%s</td><td colspan="3" class="n">结构不足</td></tr>' % r["name"]
             continue
         need = ""
+        # 2026-12-03：变量改名 pos_cell。旧版复用 pos_txt，被 5min 行最后一次赋值覆盖，
+        # 模板"日线位置"实际显示的是 5min 的位置（创业板：日线中枢内 → 显示中枢下方 0.8%）。
         if r["pos"] == "中枢下方":
-            pos_txt = "中枢下方 %.1f%%" % abs(r["dist"])
+            pos_cell = "中枢下方 %.1f%%" % abs(r["dist"])
         elif r["pos"] == "中枢上方":
-            pos_txt = "中枢上方 +%.1f%%" % abs(r["dist"])
+            pos_cell = "中枢上方 +%.1f%%" % abs(r["dist"])
         else:
-            pos_txt = "中枢内"
-        # 上方中枢只在 3% 内才有"压力带"意义；更远的当参照物会误导（2026-12-01）
+            pos_cell = "中枢内"
+        # 上一个中枢只在 3% 内才展示细节；方向词按压力/支撑分别写，不再统一"需涨"
         if r.get("pzd") is not None and abs(r.get("pdist", 999)) <= 3.0:
-            pz = "%.2f~%.2f<br><span style=\"font-size:11px;color:#8a919c\">%s 需涨 %.2f%%</span>" % (
+            pz = "%.2f~%.2f<br><span style=\"font-size:11px;color:#8a919c\">%s 距现价 %.2f%%</span>" % (
                 r["pzd"], r["pzg"], r.get("ppos", ""), abs(r.get("pdist", 0)))
         elif r.get("pzd") is not None:
             pz = '<span style="color:#9a9aa0">远端 %.2f~%.2f（%+.1f%%）</span>' % (
@@ -1208,10 +1276,10 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
             pz = '<span style="color:#9a9aa0">—</span>'
         lad_rows += ('<tr><td>%s</td><td class="n">%.2f~%.2f</td>'
                      '<td class="n">%s</td><td class="n">%s</td></tr>'
-                     % (r["name"], r["zd"], r["zg"], pos_txt, pz))
+                     % (r["name"], r["zd"], r["zg"], pos_cell, pz))
     ladder_html = ('<div class="card"><h2>级别梯 <span class="pill p-grey">现价 %.2f</span>%s</h2>'
                    '<table><tr><th>级别</th><th class="n">最后中枢</th>'
-                   '<th class="n">位置/距边界</th><th class="n">上方中枢（压力带）</th></tr>%s</table>'
+                   '<th class="n">位置/距边界</th><th class="n">上一个中枢（压力/支撑带）</th></tr>%s</table>'
                    '<div style="font-size:11.5px;color:#9a9aa0;margin-top:8px">'
                    '大级别定方向、小级别定动作。日线中枢只用来判“结构坏没坏”，'
                    '能不能动手看 30min / 5min；上方中枢就是压力带下沿／上沿。</div><!--GAP--></div>'
@@ -1482,7 +1550,8 @@ document.querySelectorAll('.tab').forEach(function(b){
         if not vd.get("title"):
             continue
         data_date = data_date or (v.get("date") or "")
-        pos = "日线中枢内" if v.get("pos") == "inside" else "日线上方"
+        pos = {"inside": "日线中枢内", "above": "日线上方",
+               "below": "日线中枢下方"}.get(v.get("pos"), "日线中枢内")
         items.append({"name": v["name"], "price": v["close"],
                       "trig": vd.get("trigger"), "sup": vd.get("add_zone"),
                       "inv": vd.get("invalidate"), "act": vd.get("act"),
