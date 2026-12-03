@@ -42,25 +42,30 @@ CSS = """
 
 
 def act_label(d):
-    """动作标签：已突破 / 贴脸不追 / 观察，再叠加承接位过远的警告。"""
-    trig, price = d.get("trig"), d["price"]
-    if not trig:
-        return d.get("act") or "空仓等"
-    gt = trig / price - 1
-    gs = (d["sup"] / price - 1) if d.get("sup") else 0
-    if gt < -0.005:
-        act = "已突破 · 可加 1/3"
-    elif gt <= 0.01:
-        act = "不追 · 空仓等收盘"
-    else:
-        act = "观察 · 未到触发"
+    """动作标签：优先用 verdict_of 生成的动作（与标题/价位同源），
+    不再用 gt 二次生成——否则科创50 绿灯会被写成"观察·未到触发"，与"持有"打架。"""
+    act = d.get("act")
+    if not act:
+        trig, price = d.get("trig"), d["price"]
+        if not trig:
+            return "空仓等"
+        gt = trig / price - 1
+        if gt < -0.005:
+            act = "已突破 · 可加 1/3"
+        elif gt <= 0.01:
+            act = "不追 · 空仓等收盘"
+        else:
+            act = "观察 · 未到触发"
+    gs = (d["sup"] / d["price"] - 1) if d.get("sup") else 0
     if gs < -0.05:
         act += " · 回踩太远不挂单"
     return act
 
 
 def say_of(d):
-    """一句话：只讲「离触发位多远」，不讲情绪。"""
+    """一句话：绿档讲"持有/回踩加"，其余只讲「离触发位多远」，不讲情绪。"""
+    if (d.get("act") or "").startswith("持有"):
+        return d.get("say") or "结构未坏，持有；回踩下方支撑不破才加，收盘跌破失效价撤。"
     trig, price = d.get("trig"), d["price"]
     if not trig:
         return d.get("say") or ""
@@ -90,23 +95,35 @@ def row_html(d):
 
     gt = trig / d["price"] - 1
     gs = sup / d["price"] - 1
-    w = inv / sup - 1
-    bw = "，带宽 %.2f%%%s" % (abs(w) * 100, " 只认收盘" if abs(w) < 0.02 else "")
-    if gs < -0.05:
-        note = ("站不上 %.2f 就先不参与：承接在 %.2f（%+.1f%%），太远，不挂单；"
-                "等它自己回到 5%% 以内再谈 B 路径。" % (trig, sup, gs * 100))
-    else:
+    # 2026-12-03 修正：
+    # 1) A 路径的止损改用结构位 inv（30min 中枢下沿），不再用触发位 trig 本身
+    #    （旧版"收盘跌回 trig 下方"＝零距离止损，且与 B 路径的 inv 口径不一致）。
+    # 2) B 路径只有承接位 sup 在现价下方才成立。旧版把 update.py 的 add_zone（突破后
+    #    回踩位）直接当"回落承接位"，三个指数都出现"承接位比现价高 0.3%~2.3%"的反向路径。
+    aw = inv / trig - 1
+    a_bw = "，带宽 %.2f%%%s" % (abs(aw) * 100, " 只认收盘" if abs(aw) < 0.02 else "")
+    a_chip = ('A 突破 收盘&gt;%.2f 加 1/3（回踩不破 %.2f 持有）'
+              '｜止损 收盘&lt;%.2f%s' % (trig, trig, inv, a_bw))
+    if sup < d["price"]:
+        w = inv / sup - 1
+        bw = "，带宽 %.2f%%%s" % (abs(w) * 100, " 只认收盘" if abs(w) < 0.02 else "")
+        b_chip = ('B 回落 承接 %.2f（%+.2f%%）｜止损 收盘&lt;%.2f%s'
+                  % (sup, gs * 100, inv, bw))
         note = ("A/B 互斥：站不上 %.2f，B 才成立；站上了，只在 %.2f 上方做，"
                 "别再等跌回 %.2f。" % (trig, trig, sup))
+    else:
+        b_chip = ('B 暂不成立（承接 %.2f 在现价上方）｜站不上 %.2f 就空仓等'
+                  % (sup, trig))
+        note = ("A/B 互斥：站不上 %.2f，当前没有下方承接位（%.2f 在现价上方），不挂单；"
+                "站上了，只在 %.2f 上方做。" % (trig, sup, trig))
     if d.get("size"):
         note += "｜仓位口径：%s" % d["size"]
     size_txt = "首笔 1/3 仓 · 今日可买 %s" % ("1/3" if gt < -0.005 else "0")
     chips = (
-        '<span class="vchip trig">A 突破 收盘&gt;%.2f 加 1/3（回踩不破 %.2f 持有）'
-        '｜止损 收盘跌回 %.2f 下方</span>'
-        '<span class="vchip addz">B 回落 承接 %.2f（%+.2f%%）｜止损 收盘&lt;%.2f%s</span>'
+        '<span class="vchip trig">%s</span>'
+        '<span class="vchip addz">%s</span>'
         '<span class="vchip size">%s</span>'
-        % (trig, trig, trig, sup, gs * 100, inv, bw, size_txt)
+        % (a_chip, b_chip, size_txt)
     )
     return head + tag + body + '<div class="vchips">%s</div>' % chips + \
         '<div class="vnote">%s</div></div></div>' % note
