@@ -663,15 +663,18 @@ def verdict_of(j):
                 "add_zone": add if addz is None else addz, "why": why}
 
     if light == "green":
-        # 2026-12-03：绿分支的失效价改取日线中枢上沿（低于 30min 下沿），
-        # 回踩加仓价取 30min 中枢下沿；旧版把 30min 上沿当回踩位，价格在现价上方 2.3%，不是回踩。
+        # 2026-12-03：绿档的 A 触发取"上方中枢下沿/当前 30min 上沿"中更近者（与关键位同源），
+        # B 承接取 30min 中枢下沿（真正的回踩加仓位），失效取日线中枢上沿。
         if cur:
             dzg = (j.get("zs") or {}).get("zg") or cur["zd"]
             g_inv = round(min(cur["zd"] * 0.997, dzg), 2)
+            g_trig = round(cur["zg"], 2)
+            if upper and upper["zd"] < g_trig:
+                g_trig = round(upper["zd"], 2)
             return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                       "价格在日线中枢上方，结构未坏；30min 中枢 %.2f~%.2f" % (cur["zd"], cur["zg"]),
                       "持有；回踩 %.2f 不破可加，收盘破 %.2f 撤" % (cur["zd"], g_inv),
-                      round(cur["zg"], 2), "日线中枢上方", inv=g_inv)
+                      g_trig, "日线中枢上方", inv=g_inv, addz=round(cur["zd"], 2))
         return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                   "价格在日线中枢上方，结构未坏", "持有；回踩中枢上沿可加", add, "日线中枢上方")
     if light == "red":
