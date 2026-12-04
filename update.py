@@ -1575,7 +1575,8 @@ document.querySelectorAll('.tab').forEach(function(b){
     document.querySelectorAll('.panel').forEach(function(x){x.classList.remove('on')});
     b.classList.add('on');
     document.getElementById('p'+b.dataset.i).classList.add('on');
-    window.scrollTo({top:0,behavior:'smooth'});
+    // 2026-12-05：取消切换时强制滚到页顶——用户点标签往往已经滚到面板处，
+    // 强制回顶会把人甩离刚看的位置。保持当前滚动位置即可。
   });
 });
 </script>
