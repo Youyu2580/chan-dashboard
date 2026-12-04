@@ -691,6 +691,37 @@ def verdict_of(j):
         pieces.append("日线 DIF 仍创新低、日线一买未成立")
 
     if upper:
+        # 2026-12-04：现价跌到 30min 当前中枢下沿之下时，旧逻辑把「上方中枢下沿」当触发、
+        # 又把「当前中枢下沿」当失效，两者同值/反了，被方向闸门拦下、页面停更
+        # （上证 3642.83=3642.83、创业板 2458.01<2459.68、科创 1361.19=1361.19）。
+        # 此时中枢下沿是头顶压力、不是脚下支撑：触发=站回当前中枢下沿，
+        # 失效=现价下方最近的结构位（日线中枢下沿/前一个 30min 中枢下沿/本段下跌低点）。
+        if cur and close < cur["zd"]:
+            trig = round(cur["zd"], 2)
+            cand = []
+            dz = (j.get("zs") or {}).get("zd")
+            if dz and dz < close:
+                cand.append(round(dz, 2))
+            for r in (j.get("ladder") or {}).get("rows") or []:
+                if r.get("name") == "30min" and r.get("pzd") and r["pzd"] < close:
+                    cand.append(round(r["pzd"], 2))
+            ep = (j.get("last_leg") or {}).get("ep")
+            if ep and ep < close:
+                cand.append(round(ep, 2))
+            inv2 = max(cand) if cand else None
+            act = "不追，等站上 %.2f" % trig
+            ttl = "30min 中枢下方，等站回 %.2f" % trig
+            size = "反弹仓 ≤ 趋势仓一半；收盘站上 %.2f 才加 1/3" % trig
+            if inv2:
+                size += "；收盘破 %.2f 结构走坏" % inv2
+            v = mk("30min", "idle", act, ttl,
+                   "；".join(pieces + ["现价在 30min 中枢（%.2f~%.2f）下方 %.2f%%，中枢下沿是上方压力"
+                                       % (cur["zd"], cur["zg"], (cur["zd"] - close) / close * 100)]),
+                   size, trig, "30min 中枢下方")
+            v["invalidate"] = inv2
+            v["add_zone"] = trig
+            return v
+
         gap = upper["zd"] - close
         pct = gap / close * 100
         trig = round(upper["zd"], 2)
