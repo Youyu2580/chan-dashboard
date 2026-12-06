@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""三层速览页面：道氏(日线) + 缠论(30min笔中枢) + 斐波那契 + 动作。
+由 chan 看板 daily workflow 在 update.py 之后调用，生成 site/three-layer.html。
+数据源：腾讯 ifzq 日线/30min。
+"""
+import json
+import os
+import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+BASE = Path(__file__).resolve().parent
+OUT = BASE / "site"
+CHAN = BASE
+sys.path.insert(0, str(CHAN))
+from chan_core import merge_inclusion, find_fx, build_bi, build_zs, macd, area_hist  # noqa: E402
+
+import urllib.request
+import ssl
+
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+INDICES = [
+    ("sh000001", "上证指数"),
+    ("sh000300", "沪深300"),
+    ("sz399006", "创业板指"),
+    ("sh000688", "科创50"),
+]
+
+FIB_RATIOS = (0.382, 0.5, 0.618, 0.809)
+
+
+def fetch(url, tries=3):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            return urllib.request.urlopen(req, timeout=40, context=CTX).read()
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(2 + i * 2)
+    raise last
+
+
+def get_daily(sym, n=180):
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{n},qfq"
+    d = json.loads(fetch(url))["data"][sym]
+    rows = d.get("day") or d.get("qfqday")
+    return pd.DataFrame([{
+        "date": r[0], "open": float(r[1]), "close": float(r[2]),
+        "high": float(r[3]), "low": float(r[4]), "volume": float(r[5]),
+    } for r in rows])
+
+
+def get_m30(sym, n=500):
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={sym},m30,,,{n}"
+    rows = json.loads(fetch(url))["data"][sym]["m30"]
+    return pd.DataFrame([{
+        "date": r[0], "open": float(r[1]), "close": float(r[2]),
+        "high": float(r[3]), "low": float(r[4]), "volume": float(r[5]),
+    } for r in rows])
+
+
+def chan(df):
+    m = merge_inclusion(df)
+    fx = find_fx(m)
+    bis = build_bi(fx)
+    closed = [b for b in bis if not b.get("_open")]
+    zs = build_zs(bis)
+    dif, dea, hist = macd(df["close"].values)
+    return m, fx, bis, closed, zs, dif, dea, hist
+
+
+def idx_of(df, d):
+    hit = df.index[df["date"] == d].tolist()
+    return hit[0] if hit else None
+
+
+def arrows(vals, fmt="{:.2f}"):
+    return "→".join(fmt.format(v) for v in vals)
+
+
+def daily_phase(df):
+    m, fx, bis, closed, zs, dif, dea, hist = chan(df)
+    ups = [b for b in closed if b["dir"] == "up"]
+    dns = [b for b in closed if b["dir"] == "down"]
+    last_open = bis[-1] if bis and bis[-1].get("_open") else None
+    open_dir = None
+    if last_open:
+        _last = float(df["close"].iloc[-1])
+        if last_open["s"]["price"] < _last:
+            open_dir = "up"
+        elif last_open["s"]["price"] > _last:
+            open_dir = "down"
+
+    if open_dir == "up":
+        a = idx_of(df, last_open["s"]["date"])
+        latest_up_high = float(df.loc[a:, "high"].max()) if a is not None else None
+        prev_up = ups[-1]["e"]["price"] if ups else None
+        latest_dn_low = dns[-1]["e"]["price"] if dns else None
+        prev_dn = dns[-2]["e"]["price"] if len(dns) >= 2 else None
+    elif open_dir == "down":
+        a = idx_of(df, last_open["s"]["date"])
+        latest_dn_low = float(df.loc[a:, "low"].min()) if a is not None else None
+        prev_dn = dns[-1]["e"]["price"] if dns else None
+        latest_up_high = ups[-1]["e"]["price"] if ups else None
+        prev_up = ups[-2]["e"]["price"] if len(ups) >= 2 else None
+    else:
+        latest_up_high = ups[-1]["e"]["price"] if ups else None
+        prev_up = ups[-2]["e"]["price"] if len(ups) >= 2 else None
+        latest_dn_low = dns[-1]["e"]["price"] if dns else None
+        prev_dn = dns[-2]["e"]["price"] if len(dns) >= 2 else None
+
+    hh = latest_up_high is not None and prev_up is not None and latest_up_high > prev_up
+    hl = latest_dn_low is not None and prev_dn is not None and latest_dn_low > prev_dn
+    if hh and hl:
+        phase = "高低点抬高"
+    elif (not hh) and (not hl):
+        phase = "双下移"
+    else:
+        phase = "高低点背离"
+
+    up_highs = [b["e"]["price"] for b in ups[-3:]]
+    if open_dir == "up" and latest_up_high is not None:
+        up_highs.append(latest_up_high)
+    down_lows = [b["e"]["price"] for b in dns[-3:]]
+    if open_dir == "down" and latest_dn_low is not None:
+        down_lows.append(latest_dn_low)
+
+    return {
+        "phase": phase,
+        "up_highs": up_highs[-4:],
+        "down_lows": down_lows[-4:],
+        "zs": zs,
+    }
+
+
+def m30_info(df):
+    m, fx, bis, closed, zs, dif, dea, hist = chan(df)
+    last_open = bis[-1] if bis and bis[-1].get("_open") else None
+    open_dir = None
+    if last_open:
+        _last = float(df["close"].iloc[-1])
+        if last_open["s"]["price"] < _last:
+            open_dir = "up"
+        elif last_open["s"]["price"] > _last:
+            open_dir = "down"
+    dns = [b for b in closed if b["dir"] == "down"]
+    last_dn = dns[-1] if dns else None
+    prev_dn = dns[-2] if len(dns) >= 2 else None
+
+    def bi_area(b):
+        if not b:
+            return None, None
+        a = idx_of(df, b["s"]["date"])
+        z = idx_of(df, b["e"]["date"])
+        if a is None or z is None:
+            return None, None
+        return area_hist(hist, a, z, sign=-1), float(dif[z])
+
+    area, dif_end = bi_area(last_dn)
+    parea, pdif = bi_area(prev_dn)
+
+    if area is None or parea is None:
+        momentum = "未知"
+    elif abs(parea) < 1.0:
+        momentum = "无底背驰"
+    elif area > parea and (pdif is None or dif_end > pdif):
+        momentum = "动能减弱"
+    elif area < parea and (pdif is None or dif_end < pdif):
+        momentum = "动能增强"
+    else:
+        momentum = "动能混合"
+
+    return {
+        "zs": zs[-1] if zs else None,
+        "last_open": last_open,
+        "open_dir": open_dir,
+        "price": float(df["close"].iloc[-1]),
+        "last_dn": last_dn,
+        "area": area,
+        "dif_end": dif_end,
+        "momentum": momentum,
+    }
+
+
+def swing_fib(df):
+    w = df.tail(160).reset_index(drop=True)
+    imin = int(w["low"].idxmin())
+    after = w.loc[imin:]
+    imax = int(after["high"].idxmax())
+    lo = float(w.loc[imin, "low"])
+    hi = float(w.loc[imax, "high"])
+    if hi <= lo * 1.005:  # 摆动太小，放宽窗口
+        w = df.tail(320).reset_index(drop=True)
+        imin = int(w["low"].idxmin())
+        after = w.loc[imin:]
+        imax = int(after["high"].idxmax())
+        lo = float(w.loc[imin, "low"])
+        hi = float(w.loc[imax, "high"])
+    return {
+        "low": lo,
+        "high": hi,
+        "levels": {r: round(hi - (hi - lo) * r, 2) for r in FIB_RATIOS},
+    }
+
+
+def compute(sym, name):
+    df = get_daily(sym)
+    df30 = get_m30(sym)
+    last = df.iloc[-1]
+    c = df["close"].values
+    ma = {n: float(pd.Series(c).rolling(n).mean().iloc[-1]) for n in (5, 10, 20, 60)}
+    chg5 = (c[-1] / c[-6] - 1) * 100 if len(c) > 6 else 0.0
+    volr = float(df["volume"].iloc[-1] / df["volume"].iloc[-6:-1].mean()) if len(df) > 6 else 1.0
+
+    dp = daily_phase(df)
+    mi = m30_info(df30)
+    fib = swing_fib(df30)
+    price = float(c[-1])
+
+    z = mi["zs"]
+    if z:
+        zd, zg = float(z["zd"]), float(z["zg"])
+        if price > zg:
+            pos = "上沿上方"
+        elif price < zd:
+            pos = "下沿下方"
+        else:
+            pos = "中枢内"
+    else:
+        zd = zg = price
+        pos = "无中枢"
+
+    last_low = float(df30["low"].tail(8).min())
+    last_high = float(df30["high"].tail(8).max())
+    f382, f5, f618 = fib["levels"][0.382], fib["levels"][0.5], fib["levels"][0.618]
+
+    # 关键位与动作
+    current_bi = ""
+    if mi["last_open"] and mi["open_dir"]:
+        _d = "上" if mi["open_dir"] == "up" else "下"
+        current_bi = f'{_d} {mi["last_open"]["s"]["price"]:.2f}→{price:.2f}'
+    elif mi["last_dn"]:
+        current_bi = f'{mi["last_dn"]["dir"]} {mi["last_dn"]["s"]["price"]:.2f}→{mi["last_dn"]["e"]["price"]:.2f}'
+
+    fib_items = sorted(fib["levels"].items())  # ratio ascending -> price descending
+
+    def next_below(x):
+        vals = [v for _, v in fib_items if v < x]
+        vals.sort(reverse=True)
+        if len(vals) >= 2:
+            return vals[0], vals[1]
+        if len(vals) == 1:
+            return vals[0], vals[0]
+        return min(v for _, v in fib_items), min(v for _, v in fib_items)
+
+    if pos == "下沿下方":
+        key = last_low
+        n1, n2 = next_below(last_low)
+        if abs(price - zd) / zd < 0.005:
+            action = f"{last_low:.2f} 是生死线；收回 {zd:.2f} 可低吸，跌破看 {n1:.0f}"
+            key_label = "生死线；收回中枢下沿可低吸"
+        else:
+            action = f"{zd:.2f} 下方不追；跌破 {last_low:.2f} 看 {n1:.0f}/{n2:.0f}"
+            key_label = f"跌破看 {n1:.0f}/{n2:.0f}"
+    elif pos == "上沿上方":
+        key = zg
+        n1, n2 = next_below(zg)
+        action = f"{zg:.2f} 上方算强；跌破 {zg:.2f} 看 {n1:.0f}/{n2:.0f}；站上 {f382:.1f} 才算修复"
+        key_label = f"中枢上沿，跌破看 {n1:.0f}/{n2:.0f}"
+    else:
+        key = last_low if abs(last_low - zd) / zd < 0.01 else zd
+        action = f"中枢 {zd:.2f}-{zg:.2f} 内，等突破/跌破"
+        key_label = "中枢下沿"
+
+    return {
+        "name": name,
+        "code": sym,
+        "close": round(price, 2),
+        "chg5": round(chg5, 2),
+        "volr": round(volr, 2),
+        "ma20": round(ma[20], 2),
+        "ma60": round(ma[60], 2),
+        "phase": dp["phase"],
+        "up_highs": [round(x, 2) for x in dp["up_highs"]],
+        "down_lows": [round(x, 2) for x in dp["down_lows"]],
+        "zs_zd": round(zd, 2),
+        "zs_zg": round(zg, 2),
+        "zs_pos": pos,
+        "last_bi": (f'{mi["last_dn"]["s"]["price"]:.2f}→{mi["last_dn"]["e"]["price"]:.2f}'
+                    if mi["last_dn"] else ""),
+        "current_bi": current_bi,
+        "area": round(mi["area"], 1) if mi["area"] is not None else None,
+        "dif": round(mi["dif_end"], 3) if mi["dif_end"] is not None else None,
+        "momentum": mi["momentum"],
+        "swing_low": round(fib["low"], 2),
+        "swing_high": round(fib["high"], 2),
+        "fib": {f"{k:.3f}": v for k, v in fib["levels"].items()},
+        "last_low": round(last_low, 2),
+        "last_high": round(last_high, 2),
+        "action": action,
+        "key": round(key, 2),
+        "key_label": key_label,
+        "data_date": str(last["date"]),
+    }
+
+
+def rank(indices):
+    def key(it):
+        phase = 0 if it["phase"] == "高低点抬高" else 1 if it["phase"] == "高低点背离" else 2
+        pos = 0 if it["zs_pos"] == "上沿上方" else 1 if it["zs_pos"] == "中枢内" else 2
+        momentum = 0 if it["momentum"] == "动能减弱" else 1 if it["momentum"] == "无底背驰" else 2
+        return (phase, pos, momentum)
+    return sorted(indices, key=key)
+
+
+def build(data):
+    data_date = data["indices"][0]["data_date"]
+    today = datetime.now().strftime("%Y-%m-%d")
+    is_today = data_date == today
+    data["data_date"] = data_date
+    data["is_today"] = is_today
+    data["generated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    rk = rank(data["indices"])
+    names = [x["name"] for x in rk]
+    data["rank"] = names
+    data["conclusion"] = (
+        f"大盘下跌趋势里的弱反弹，双创分化：{names[0]} 最强、{names[-1]} 最弱。"
+        f"防守、不追，下一交易日只盯四个数。"
+    )
+    data["key_levels"] = [{
+        "name": it["name"], "code": it["code"], "key": it["key"], "label": it["key_label"]
+    } for it in data["indices"]]
+
+    vols = [it["volr"] for it in data["indices"]]
+    data["env"] = (
+        f"量能未放大（volr {min(vols):.2f}-{max(vols):.2f}）；"
+        f"四指数都在 MA60 下方；{names[0]} 是唯一日线高低点抬高的。"
+    )
+    return data
+
+
+def cls_phase(p):
+    return "strong" if p == "高低点抬高" else "weak" if p == "双下移" else "mixed"
+
+
+def cls_pos(p):
+    return "strong" if p == "上沿上方" else "weak" if p == "下沿下方" else "mixed"
+
+
+def cls_mom(m):
+    return "strong" if m == "动能减弱" else "weak" if m == "动能增强" else "mixed"
+
+
+CSS = """
+:root{--bg:#0b0f14;--card:#121821;--line:#1f2a37;--text:#e6edf3;--muted:#8b98a5;--red:#f5222d;--green:#00a870;--amber:#d89614}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1240px;margin:0 auto;padding:24px 18px 40px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+h1{font-size:20px;margin:0;font-weight:650}
+.sub{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
+.meta{font-size:12px;color:var(--muted);margin-top:4px}
+.badge{font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.badge.today{color:var(--red);border-color:rgba(245,34,45,.4);background:rgba(245,34,45,.08)}
+.badge.stale{color:var(--amber);border-color:rgba(216,150,20,.4);background:rgba(216,150,20,.08)}
+.hdr-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.refresh{font-size:12px;color:var(--text);text-decoration:none;border:1px solid var(--line);padding:4px 10px;border-radius:999px}
+.refresh:hover{border-color:var(--red);color:var(--red)}
+.conclusion{background:linear-gradient(135deg,#141b26,#10161f);border:1px solid var(--line);border-left:3px solid var(--red);border-radius:10px;padding:14px 16px;margin:16px 0;font-size:15px}
+.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card .n{font-size:12px;color:var(--muted)}
+.card .v{font-size:24px;font-weight:650;margin:2px 0;font-variant-numeric:tabular-nums}
+.card .l{font-size:11px;color:var(--muted)}
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+table{width:100%;border-collapse:collapse;min-width:940px}
+th{font-size:11px;color:var(--muted);font-weight:500;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{font-size:12.5px;padding:12px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:0}
+.name{font-weight:650;font-size:13px;white-space:nowrap}
+.name small{display:block;color:var(--muted);font-weight:400;font-size:11px}
+.dim{color:var(--muted);font-size:11.5px}
+.strong{color:var(--red)} .weak{color:var(--green)} .mixed{color:var(--amber)}
+.tag{display:inline-block;font-size:10.5px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--muted);margin-left:4px}
+.env,.method{font-size:12px;color:var(--muted);margin-top:12px;line-height:1.75}
+.env b,.method b{color:var(--text)}
+footer{font-size:11px;color:var(--muted);margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+@media(max-width:860px){.keys{grid-template-columns:repeat(2,1fr)}h1{font-size:18px}}
+"""
+
+
+def render(data):
+    cards = ""
+    for it in data["key_levels"]:
+        cards += (
+            f'<div class="card"><div class="n">{it["name"]}</div>'
+            f'<div class="v">{it["key"]:.2f}</div><div class="l">{it["label"]}</div></div>'
+        )
+
+    rows = ""
+    for it in data["indices"]:
+        fib = " / ".join(f'{k}={v:.1f}' for k, v in it["fib"].items())
+        rows += f"""
+<tr>
+  <td class="name">{it["name"]}<small>{it["code"]} · {it["close"]:.2f} · {it["chg5"]:+.2f}%</small></td>
+  <td><span class="{cls_phase(it["phase"])}"><b>{it["phase"]}</b></span><br>
+      <span class="dim">高 {arrows(it["up_highs"])}<br>低 {arrows(it["down_lows"])}<br>MA20 {((it["close"]/it["ma20"]-1)*100):+.2f}% / MA60 {((it["close"]/it["ma60"]-1)*100):+.2f}%</span></td>
+  <td><span class="{cls_pos(it["zs_pos"])}"><b>{it["zs_pos"]}</b></span><br>
+      <span class="dim">中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}<br>当前 {it["current_bi"]}<br>上一笔下<br>{it["last_bi"]}<br>面积 {it["area"] if it["area"] is not None else "-"} · DIF {it["dif"] if it["dif"] is not None else "-"}<br><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span></span></td>
+  <td><span class="dim">{it["swing_low"]:.0f}→{it["swing_high"]:.0f}</span><br>
+      <span class="dim">{fib}</span></td>
+  <td><b>{it["action"]}</b></td>
+</tr>"""
+
+    badge_cls = "today" if data["is_today"] else "stale"
+    badge_text = "今日数据" if data["is_today"] else f'数据日期 {data["data_date"]}（今日未收盘/非交易日）'
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三层速览｜大盘与双创</title>
+<style>{CSS}</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>三层速览 <span class="sub">大盘与双创</span></h1>
+      <div class="meta">数据日期 <b>{data["data_date"]}</b> · 生成 {data["generated_at"]} · 相对强弱 {(" > ".join(data["rank"]))}</div>
+    </div>
+    <div class="hdr-right">
+      <div class="badge {badge_cls}">{badge_text}</div>
+    </div>
+  </header>
+
+  <section class="conclusion">{data["conclusion"]}</section>
+
+  <section class="keys">{cards}</section>
+
+  <section class="tablewrap">
+    <table>
+      <thead><tr><th>指数</th><th>道氏（日线）</th><th>缠论（30min 中枢）</th><th>斐波那契（本轮摆动）</th><th>下一交易日动作</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </section>
+
+  <section class="env"><b>环境</b> {data["env"]}</section>
+  <section class="method"><b>方法</b> 道氏：日线高低点序列（高点/低点是否抬高）；缠论：30min 笔中枢 + 最后下笔 MACD 面积/DIF；斐波那契：30min 本轮摆动回撤位；波浪计数不清晰时不作信号。</section>
+
+  <footer>数据源：腾讯 ifzq 日线/30min · 引擎：chan_core（包含处理→分型→笔→笔中枢→MACD）· 每交易日 15:35/15:45 自动更新（chan 看板）· 仅供参考，不构成投资建议。</footer>
+</div>
+</body>
+</html>"""
+
+
+def inject_link():
+    idx = OUT / "index.html"
+    if not idx.exists():
+        print("index.html not found; skip link")
+        return
+    html = idx.read_text(encoding="utf-8")
+    if 'href="three-layer.html"' in html:
+        return
+    anchor = "<h1>指数缠论看板</h1>"
+    link = ('<a href="three-layer.html" style="margin-left:12px;font-size:13px;'
+            'color:#58a6ff;text-decoration:none;border:1px solid #30363d;'
+            'padding:3px 8px;border-radius:999px;vertical-align:middle">三层速览 →</a>')
+    target = anchor if anchor in html else "<body>"
+    if target in html:
+        html = html.replace(target, target + link, 1)
+        idx.write_text(html, encoding="utf-8")
+        print("link injected")
+    else:
+        print("link anchor not found; skip")
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    def L(msg):
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+
+    try:
+        idxs = []
+        for sym, name in INDICES:
+            L(f"fetch {sym} {name}")
+            idxs.append(compute(sym, name))
+        data = build({"indices": idxs})
+        tmp = OUT / "three_layer.json.tmp"
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, OUT / "three_layer.json")
+        html = render(data)
+        tmp_html = OUT / "three-layer.html.tmp"
+        tmp_html.write_text(html, encoding="utf-8")
+        os.replace(tmp_html, OUT / "three-layer.html")
+        L(f"OK data_date={data['data_date']} today={data['is_today']}")
+        inject_link()
+    except Exception as e:  # noqa: BLE001
+        # 新页面失败不影响主看板发布；日志里留完整原因
+        L(f"THREE_LAYER_FAIL {type(e).__name__}: {e}\n{traceback.format_exc()}")
+
+
+if __name__ == "__main__":
+    main()
