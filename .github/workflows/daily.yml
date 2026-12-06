@@ -26,10 +26,13 @@ jobs:
           python-version: "3.12"
 
       - name: deps
-        run: pip install --quiet pillow
+        run: pip install --quiet pillow pandas
 
       - name: build site
         run: python update.py
+
+      - name: build three-layer
+        run: python three_layer.py
 
       - name: persist history
         run: |
