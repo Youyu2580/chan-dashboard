@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -27,6 +27,8 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 CTX = ssl.create_default_context()
 CTX.check_hostname = False
 CTX.verify_mode = ssl.CERT_NONE
+
+TZ = timezone(timedelta(hours=8))
 
 INDICES = [
     ("sh000001", "上证指数"),
@@ -325,11 +327,11 @@ def rank(indices):
 
 def build(data):
     data_date = data["indices"][0]["data_date"]
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
     is_today = data_date == today
     data["data_date"] = data_date
     data["is_today"] = is_today
-    data["generated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    data["generated_at"] = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
 
     rk = rank(data["indices"])
     names = [x["name"] for x in rk]
@@ -491,7 +493,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
     def L(msg):
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
+        print(f"[{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
 
     try:
         idxs = []
