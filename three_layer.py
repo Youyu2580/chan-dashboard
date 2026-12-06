@@ -398,7 +398,26 @@ tr:last-child td{border-bottom:0}
 .env,.method{font-size:12px;color:var(--muted);margin-top:12px;line-height:1.75}
 .env b,.method b{color:var(--text)}
 footer{font-size:11px;color:var(--muted);margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+.mobile-cards{display:none}
+.m-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.m-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:15px}
+.m-head span{font-size:12px;color:var(--muted)}
+.m-tags{display:flex;gap:8px;flex-wrap:wrap;font-size:11px;margin:6px 0}
+.m-action{font-size:13.5px;line-height:1.6;margin:6px 0 2px}
+.m-card details{margin-top:8px;border-top:1px solid var(--line);padding-top:8px}
+.m-card summary{font-size:12px;color:var(--muted);cursor:pointer}
+.m-row{display:grid;grid-template-columns:62px 1fr;gap:8px;font-size:12px;line-height:1.65;padding:5px 0;border-top:1px dashed rgba(255,255,255,.05)}
+.m-row>span{color:var(--muted)}
 @media(max-width:860px){.keys{grid-template-columns:repeat(2,1fr)}h1{font-size:18px}}
+@media(max-width:820px){
+  .tablewrap{display:none}
+  .mobile-cards{display:grid;gap:10px}
+  .wrap{padding:18px 12px 32px}
+  h1{font-size:19px}
+  .conclusion{font-size:14px;padding:12px 14px}
+  .card .v{font-size:22px}
+}
+@media(max-width:380px){.keys{grid-template-columns:1fr}}
 """
 
 
@@ -424,6 +443,22 @@ def render(data):
       <span class="dim">{fib}</span></td>
   <td><b>{it["action"]}</b></td>
 </tr>"""
+
+    mcards = ""
+    for it in data["indices"]:
+        fib = " / ".join(f'{k}={v:.1f}' for k, v in it["fib"].items())
+        mcards += f"""
+<div class="m-card">
+  <div class="m-head"><b>{it["name"]}</b><span>{it["code"]} · {it["close"]:.2f} · {it["chg5"]:+.2f}%</span></div>
+  <div class="m-tags"><span class="{cls_phase(it["phase"])}">{it["phase"]}</span><span class="{cls_pos(it["zs_pos"])}">{it["zs_pos"]}</span><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span></div>
+  <div class="m-action">{it["action"]}</div>
+  <details>
+    <summary>明细（道氏 / 缠论 / 斐波那契）</summary>
+    <div class="m-row"><span>道氏</span><div>高 {arrows(it["up_highs"])}<br>低 {arrows(it["down_lows"])}<br>MA20 {((it["close"]/it["ma20"]-1)*100):+.2f}% / MA60 {((it["close"]/it["ma60"]-1)*100):+.2f}%</div></div>
+    <div class="m-row"><span>缠论</span><div>中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}<br>当前 {it["current_bi"]}<br>上一笔下 {it["last_bi"]}<br>面积 {it["area"] if it["area"] is not None else "-"} · DIF {it["dif"] if it["dif"] is not None else "-"}</div></div>
+    <div class="m-row"><span>斐波那契</span><div>{it["swing_low"]:.0f}→{it["swing_high"]:.0f}<br>{fib}</div></div>
+  </details>
+</div>"""
 
     badge_cls = "today" if data["is_today"] else "stale"
     badge_text = "今日数据" if data["is_today"] else f'数据日期 {data["data_date"]}（今日未收盘/非交易日）'
@@ -458,6 +493,8 @@ def render(data):
       <tbody>{rows}</tbody>
     </table>
   </section>
+
+  <section class="mobile-cards">{mcards}</section>
 
   <section class="env"><b>环境</b> {data["env"]}</section>
   <section class="method"><b>方法</b> 道氏：日线高低点序列（高点/低点是否抬高）；缠论：30min 笔中枢 + 最后下笔 MACD 面积/DIF；斐波那契：30min 本轮摆动回撤位；波浪计数不清晰时不作信号。</section>
