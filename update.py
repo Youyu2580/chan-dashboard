@@ -1268,7 +1268,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                     '日线本波 %.2f→%.2f（%s~%s）已全回吐，现价在起点下方 %.1f%%：'
                     '0.618/0.786 回撤位失效，不列；改看前低与下方中枢。</div>'
                     % (fib["lo"], fib["hi"], fib.get("s", ""), fib.get("e", ""),
-                       (_c / fib["lo"] - 1) * 100))
+                       abs((_c / fib["lo"] - 1) * 100)))
 
     conds = []
     if j["m30_zs"]:
