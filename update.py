@@ -632,6 +632,23 @@ def _upper_zone(close, zs_list):
     return min(cand, key=lambda z: z["zd"])
 
 
+def _lower_zone(close, zs_list):
+    """现价**下方最近**的中枢（上沿 < close），按时间倒序取第一个。没有则 None。
+
+    2026-12-08 新增。动机：决策带只给了「站上 X 才看」，用户问「跌破哪个位置
+    该看下面哪个中枢」却答不出来——B 路径甚至写「当前没有下方承接位」。
+    下方中枢的上沿是第一道承接、下沿才是结构失效；两者必须一起给。
+
+    注意不能按「上沿最高」取：科创50 现价 1328.37，半年前有个 1265.53~1302.77
+    的老中枢上沿 1302.77 比近期 1256.53~1277.34 更高，但那个中枢早已失效。
+    中枢必须按时间先后找最近的一个。
+    """
+    for z in reversed(zs_list):
+        if z["zg"] < close:
+            return z
+    return None
+
+
 def verdict_of(j):
     """把结构素材压成一句决策：级别 + 结论 + 触发价 + 失效价 + 仓位。
 
@@ -656,11 +673,12 @@ def verdict_of(j):
     add = round(cur["zg"], 2) if cur else None
     upper = _upper_zone(close, m30)
 
-    def mk(level, d, act, title, call, size, trigger=None, why="", inv=None, addz=None):
+    def mk(level, d, act, title, call, size, trigger=None, why="", inv=None, addz=None, down=None):
         return {"level": level, "dir": d, "act": act, "title": title, "call": call, "size": size,
                 "trigger": trigger,
                 "invalidate": invalid if inv is None else inv,
-                "add_zone": add if addz is None else addz, "why": why}
+                "add_zone": add if addz is None else addz, "why": why,
+                "down_zs": down}
 
     if light == "green":
         # 2026-12-03：绿档的 A 触发取"上方中枢下沿/当前 30min 上沿"中更近者（与关键位同源），
@@ -698,29 +716,52 @@ def verdict_of(j):
         # 失效=现价下方最近的结构位（日线中枢下沿/前一个 30min 中枢下沿/本段下跌低点）。
         if cur and close < cur["zd"]:
             trig = round(cur["zd"], 2)
-            cand = []
-            dz = (j.get("zs") or {}).get("zd")
-            if dz and dz < close:
-                cand.append(round(dz, 2))
-            for r in (j.get("ladder") or {}).get("rows") or []:
-                if r.get("name") == "30min" and r.get("pzd") and r["pzd"] < close:
-                    cand.append(round(r["pzd"], 2))
-            ep = (j.get("last_leg") or {}).get("ep")
-            if ep and ep < close:
-                cand.append(round(ep, 2))
-            inv2 = max(cand) if cand else None
+            # 2026-12-08：下方中枢优先。旧版只挑日线中枢下沿/上一个中枢下沿，
+            # 上证挑到 3574.27——可它落在下方 30min 中枢 3565.59~3585.22 内部，
+            # 跌破它只是「进了中枢」，不是结构坏；真正的失效是中枢下沿 3565.59。
+            # 同时把 B 路径承接位补成该中枢上沿（旧版写「当前没有下方承接位」，是事实错误）。
+            low = _lower_zone(close, m30)
+            down = None
+            sup2 = None
+            if low:
+                down = {"zd": round(low["zd"], 2), "zg": round(low["zg"], 2),
+                        "start": low["start"][:10], "end": low["end"][:10]}
+                inv2 = down["zd"]
+                sup2 = down["zg"]
+                nxt = _lower_zone(down["zd"] - 0.01, m30)
+                if nxt:
+                    down["next"] = "30min 中枢 %.2f~%.2f" % (nxt["zd"], nxt["zg"])
+            else:
+                cand = []
+                dz = (j.get("zs") or {}).get("zd")
+                if dz and dz < close:
+                    cand.append(round(dz, 2))
+                for r in (j.get("ladder") or {}).get("rows") or []:
+                    if r.get("name") == "30min" and r.get("pzd") and r["pzd"] < close:
+                        cand.append(round(r["pzd"], 2))
+                ep = (j.get("last_leg") or {}).get("ep")
+                if ep and ep < close:
+                    cand.append(round(ep, 2))
+                inv2 = max(cand) if cand else None
             act = "不追，等站上 %.2f" % trig
             ttl = "30min 中枢下方，等站回 %.2f" % trig
-            size = "反弹仓 ≤ 趋势仓一半；收盘站上 %.2f 才加 1/3" % trig
-            if inv2:
-                size += "；收盘破 %.2f 结构走坏" % inv2
-            v = mk("30min", "idle", act, ttl,
-                   "；".join(pieces + ["现价在 30min 中枢（%.2f~%.2f）下方 %.2f%%，中枢下沿是上方压力"
-                                       % (cur["zd"], cur["zg"], (cur["zd"] - close) / close * 100)]),
-                   size, trig, "30min 中枢下方")
-            v["invalidate"] = inv2
-            v["add_zone"] = trig
-            return v
+            if down:
+                # 跌破路径交给 verdict.py 的 B chip 渲染，这里不再重复（同页同一句话
+                # 出现两次以上，用户会不知道该信哪一处）。
+                size = "反弹仓 ≤ 趋势仓一半；收盘站上 %.2f 才加 1/3" % trig
+                call2 = "下方最近 30min 中枢 %.2f~%.2f（上沿 %.2f 是承接、下沿 %.2f 是失效）" % (
+                    down["zd"], down["zg"], sup2, down["zd"])
+            else:
+                size = "反弹仓 ≤ 趋势仓一半；收盘站上 %.2f 才加 1/3" % trig
+                if inv2:
+                    size += "；收盘破 %.2f 结构走坏" % inv2
+                call2 = "下方无 30min 中枢，失效按最近结构位 %.2f" % (inv2 or 0)
+            return mk("30min", "idle", act, ttl,
+                      "；".join(pieces + ["现价在 30min 中枢（%.2f~%.2f）下方 %.2f%%，中枢下沿是上方压力"
+                                          % (cur["zd"], cur["zg"], (cur["zd"] - close) / close * 100),
+                                         call2]),
+                      size, trig, "30min 中枢下方",
+                      inv=inv2, addz=(sup2 if sup2 else trig), down=down)
 
         gap = upper["zd"] - close
         pct = gap / close * 100
@@ -1125,7 +1166,7 @@ SOURCE_TABLE = """
 <table>
 <tr><th>本站口径</th><th>原文（《教你炒股票》）</th></tr>
 <tr><td>用<b>笔</b>做中枢的最小零件</td><td>第18/20课：中枢由"三个连续<b>次级别走势类型</b>"重叠确定，区间 <code>[max(a2,b2,c2), min(a1,b1,c1)]</code>，简化为 <code>[max(a2,c2), min(a1,c1)]</code>。笔≠走势类型，简化了一级。</td></tr>
-<tr><td>延伸：<b>整笔区间</b>与中枢区间有重叠即延伸，不设笔数截断</td><td>第20课中心定理一：中枢延伸 ⟺ 任意 <code>[dn,gn]</code> 与 <code>[ZD,ZG]</code> 有重叠。<b>2026-11-24 已对齐</b>（旧版用"笔端点落入区间"+9 笔截断，实测会让中枢上沿偏高、触发价随数据漂移）。</td></tr>
+<tr><td>延伸口径<b>分级别</b>：30min/5min 用整笔区间重叠即延伸；日线/月线用<b>笔端点</b>回落中枢 + 9 笔上限</td><td>第20课中心定理一：中枢延伸 ⟺ 任意 <code>[dn,gn]</code> 与 <code>[ZD,ZG]</code> 有重叠。30min/5min 按字面口径（笔≈次级别走势类型）；日线/月线一笔太长，整笔区间会贯穿中枢（实测月线上证上沿被撑到 3709），故用端点口径并截断。<b>2026-11-24 起分级别</b>。</td></tr>
 <tr><td>月线闸门三态</td><td>站上月线中枢上沿=放行；在中枢内部=只做小级别；跌破下沿=大级别破位。本站把"内部"当作震荡而非破位，这是本站的读法，原文没有这条量化规则。</td></tr>
 <tr><td>缺口只作一行<b>旁证</b>，不进判定</td><td>缺口不是缠论要素。原文里缺口只出现在<b>线段划分的特征序列</b>（有无缺口决定线段破坏要不要第三元素确认），是分类判据、不是目标位。本站连线段都没自动识别，所以缺口只作参考，信号灯 / 升级状态机 / 触发表一概不用它。</td></tr>
 <tr><td>量价配合四象限</td><td>不用"缩量=好"的单边门槛：指数是加权合成，低位放量可能是出清也可能是破位加速，本站只做描述不做判定。</td></tr>
@@ -1401,7 +1442,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
 %(stab)s
 <details class="card"><summary>风控提示（原文规则，点开）</summary><div style="margin-top:10px">%(risk)s</div></details>
 <div class="card">
-  <h2>关键位 <span class="pill p-grey">仅在缠论位之外补三个参考点</span></h2>
+  <h2>关键位 <span class="pill p-grey">仅补参考点；0.618/0.786=月线最后一笔回撤</span></h2>
   <table><tr><th>压力</th><th class="n">点位</th></tr>%(res)s</table>
   <table style="margin-top:8px"><tr><th>支撑</th><th class="n">点位</th></tr>%(sup)s</table>
 </div>
@@ -1599,7 +1640,7 @@ document.querySelectorAll('.tab').forEach(function(b){
         items.append({"name": v["name"], "price": v["close"],
                       "trig": vd.get("trigger"), "sup": vd.get("add_zone"),
                       "inv": vd.get("invalidate"), "act": vd.get("act"),
-                      "size": vd.get("size"),
+                      "size": vd.get("size"), "down": vd.get("down_zs"),
                       "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
     if _vmod and items:
         verdict_html = _vmod.render_band(items, data_date, gen_at)
