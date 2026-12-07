@@ -21,7 +21,7 @@ import shutil
 CSS = """
 .vact{display:inline-block;padding:2px 9px;border-radius:6px;background:#fff3da;color:#8a5a10;
       font-weight:800;font-size:12px;margin-right:7px;white-space:nowrap}
-.vlvl{font-size:11.5px;color:#7a828f}
+.vlvl{font-size:11.5px;color:#7a828f;white-space:nowrap}
 .vnote{font-size:11.5px;color:#9a9aa0;margin-top:5px;line-height:1.5}
 .vhd{float:right;font-weight:400;font-size:11.5px;color:#9a9aa0;padding-top:2px}
 /* 决策带里的长句必须能折行：nowrap + .vband{overflow:hidden} 会在手机右边缘直接裁掉 */
