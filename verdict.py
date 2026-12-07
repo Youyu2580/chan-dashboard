@@ -104,17 +104,29 @@ def row_html(d):
     a_bw = "，带宽 %.2f%%%s" % (abs(aw) * 100, " 只认收盘" if abs(aw) < 0.02 else "")
     a_chip = ('A 突破 收盘&gt;%.2f 加 1/3（回踩不破 %.2f 持有）'
               '｜止损 收盘&lt;%.2f%s' % (trig, trig, inv, a_bw))
+    down = d.get("down") or {}
     if sup < d["price"]:
         w = inv / sup - 1
         bw = "，带宽 %.2f%%%s" % (abs(w) * 100, " 只认收盘" if abs(w) < 0.02 else "")
-        b_chip = ('B 回落 承接 %.2f（%+.2f%%）｜止损 收盘&lt;%.2f%s'
-                  % (sup, gs * 100, inv, bw))
-        note = ("A/B 互斥：站不上 %.2f，B 才成立；站上了，只在 %.2f 上方做，"
-                "别再等跌回 %.2f。" % (trig, trig, sup))
+        if down.get("zg") and abs(down["zg"] - sup) < 0.005:
+            # 2026-12-08：B 路径必须写清「跌破哪条线进入哪个中枢、破哪条才是下一档」。
+            # 旧版只写「承接 X｜止损 Y」，用户看不出 Y 是下方中枢的哪条边。
+            nxt = ("，下一档看 " + down["next"]) if down.get("next") else ""
+            b_chip = ('B 回落 %.2f（%+.2f%%）进下方 30min 中枢 %.2f~%.2f'
+                      '｜收盘破 %.2f 走坏%s%s'
+                      % (sup, gs * 100, down["zd"], down["zg"], down["zd"], nxt, bw))
+            note = ("A/B 互斥：站不上 %.2f 就走 B——回落到 %.2f 是下方中枢上沿；"
+                    "收盘破 %.2f 才结构走坏。站上了，只在 %.2f 上方做。"
+                    % (trig, sup, down["zd"], trig))
+        else:
+            b_chip = ('B 回落 承接 %.2f（%+.2f%%）｜止损 收盘&lt;%.2f%s'
+                      % (sup, gs * 100, inv, bw))
+            note = ("A/B 互斥：站不上 %.2f，B 才成立；站上了，只在 %.2f 上方做，"
+                    "别再等跌回 %.2f。" % (trig, trig, sup))
     else:
         b_chip = ('B 暂不成立（承接 %.2f 在现价上方）｜站不上 %.2f 就空仓等'
                   % (sup, trig))
-        note = ("A/B 互斥：站不上 %.2f，当前没有下方承接位（%.2f 在现价上方），不挂单；"
+        note = ("A/B 互斥：站不上 %.2f，承接位 %.2f 还在现价上方，不挂单；"
                 "站上了，只在 %.2f 上方做。" % (trig, sup, trig))
     if d.get("size"):
         note += "｜仓位口径：%s" % d["size"]
