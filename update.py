@@ -588,16 +588,22 @@ def judge(level, m30, monthly, m5=None):
     out["monthly_pos"] = ("无中枢" if mz is None
                           else ("上方" if close > mz["zg"] else ("下方" if close < mz["zd"] else "内")))
 
-    ups = [b for b in monthly["bis"] if b["dir"] == "up"]
+    # 2026-12-08：斐波那契改「日线最后一笔向上笔」。原来用月线最后一笔，实测离现价太远：
+    # 创业板月线 0.382 距现价 +42%、科创 0.786 距 −25.8%、上证 0.786 距 −8.3%，
+    # 挂进「关键位」表当买卖参考没有意义。30min 摆动级留在三层速览页（短期用 30min，
+    # 主看板用日线，两级各管一段）。现价跌破这笔起点=本波全回吐，fib 位失效（valid=False）。
+    ups = [b for b in level["bis"] if b["dir"] == "up"]
     fib = None
     if ups:
         u = ups[-1]
         lo, hi = u["s"]["price"], u["e"]["price"]
         if hi > lo:
             fib = {"lo": round(lo, 2), "hi": round(hi, 2),
+                   "s": u["s"]["date"][:10], "e": u["e"]["date"][:10],
                    "r382": round(hi - (hi - lo) * 0.382, 2), "r500": round(hi - (hi - lo) * 0.5, 2),
                    "r618": round(hi - (hi - lo) * 0.618, 2), "r786": round(hi - (hi - lo) * 0.786, 2),
-                   "ret": round((hi - close) / (hi - lo) * 100, 1)}
+                   "ret": round((hi - close) / (hi - lo) * 100, 1),
+                   "valid": close > lo}
     out["fib"] = fib
     out["ma20"] = round(sum(b["c"] for b in bars[-20:]) / 20, 2)
     out["light"], out["title"] = light_of_levels(level, dz, pos, out["d_down"], mz,
@@ -1230,11 +1236,11 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     _side("MA20", j["ma20"])
     if j.get("sell3"):
         _side("三卖 / 第一次反弹高点", j["sell3"])
-    if fib.get("r618"):
+    if fib.get("r618") and fib.get("valid", True):
         _side("0.618 回撤", fib["r618"])
     if mz and mz.get("zg"):
         _side("月线中枢上沿", mz["zg"])
-    if fib.get("r786"):
+    if fib.get("r786") and fib.get("valid", True):
         _side("0.786 回撤", fib["r786"])
     # 日线中枢上/下沿补一个参照（与级别梯的"最后中枢"同值，但分侧后不再方向错乱）
     if dz.get("zg") and dz["zg"] >= _c:
@@ -1245,8 +1251,24 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     _up = _upper_zone(_c, j.get("m30_zs") or [])
     if _up and (_up["zd"] - _c) / _c <= 0.03:
         rows_res.append(("30min 上方中枢下沿", _up["zd"]))
+    # 2026-12-08：下方最近 30min 中枢也列进支撑，与决策行同源。
+    # 否则 fib 失效时（创业板）支撑列会空着，用户看不到脚下的结构。
+    _low = _lower_zone(_c, j.get("m30_zs") or [])
+    if _low:
+        rows_sup.append(("30min 下方中枢上沿", round(_low["zg"], 2)))
+        rows_sup.append(("30min 下方中枢下沿", round(_low["zd"], 2)))
     rows_res.sort(key=lambda x: x[1])
     rows_sup.sort(key=lambda x: -x[1])
+
+    # 日线本波已全回吐（现价跌破最后一笔向上笔起点）时，fib 位失效，不列进压力/支撑，
+    # 用一行红字说明——否则创业板会把 +12.6% 的月线 0.618 当"压力"、把已经跌破的位当"支撑"。
+    fib_note = ""
+    if fib and fib.get("valid") is False:
+        fib_note = ('<div style="font-size:11.5px;color:#c0392b;margin-top:8px;line-height:1.6">'
+                    '日线本波 %.2f→%.2f（%s~%s）已全回吐，现价在起点下方 %.1f%%：'
+                    '0.618/0.786 回撤位失效，不列；改看前低与下方中枢。</div>'
+                    % (fib["lo"], fib["hi"], fib.get("s", ""), fib.get("e", ""),
+                       (_c / fib["lo"] - 1) * 100))
 
     conds = []
     if j["m30_zs"]:
@@ -1442,9 +1464,10 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
 %(stab)s
 <details class="card"><summary>风控提示（原文规则，点开）</summary><div style="margin-top:10px">%(risk)s</div></details>
 <div class="card">
-  <h2>关键位 <span class="pill p-grey">仅补参考点；0.618/0.786=月线最后一笔回撤</span></h2>
+  <h2>关键位 <span class="pill p-grey">仅补参考点；0.618/0.786=日线最后一笔回撤</span></h2>
   <table><tr><th>压力</th><th class="n">点位</th></tr>%(res)s</table>
   <table style="margin-top:8px"><tr><th>支撑</th><th class="n">点位</th></tr>%(sup)s</table>
+  %(fibnote)s
 </div>
 <div class="card">
   <h2>日线结构图 <span class="pill p-grey">蓝线=笔 橙框=中枢</span></h2>
@@ -1478,6 +1501,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
         "stab": stab_html, "vol": vol_html,
         "res": "".join('<tr><td>%s</td><td class="n">%.2f</td></tr>' % (a, b) for a, b in rows_res),
         "sup": "".join('<tr><td>%s</td><td class="n">%.2f</td></tr>' % (a, b) for a, b in rows_sup),
+        "fibnote": fib_note,
         "conds": "".join("<tr><td>%s</td><td>%s</td></tr>" % c for c in conds),
         "chart": chart, "bt": btr, "btt": btt, "btp": bt_period, "hist": hist_tbl, "src": SOURCE_TABLE,
     }
@@ -1519,7 +1543,7 @@ def main():
             levels.append((j["sell3"], "SELL3 %.0f" % j["sell3"], (20, 128, 66)))
         if j.get("buy3"):
             levels.append((j["buy3"], "BUY3 %.0f" % j["buy3"], (20, 128, 66)))
-        if fib_.get("r618"):
+        if fib_.get("r618") and fib_.get("valid", True):
             levels.append((fib_["r618"], "0.618 %.0f" % fib_["r618"], (216, 126, 16)))
         if mz_ and mz_.get("zg"):
             levels.append((mz_["zg"], "M-ZS %.0f" % mz_["zg"], (150, 60, 160)))
