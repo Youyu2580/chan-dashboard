@@ -346,6 +346,11 @@ def compute(sym, name):
             action = f"中枢 {zd:.2f}-{zg:.2f} 内，等突破/跌破"
         key_label = "中枢下沿"
 
+    # 2026-12-09：动作与关键位全部是 30min 口径（中枢/下笔/斐波那契摆动都是 30min），
+    # 统一加级别前缀，避免读者把动作当成日线级别的结论。
+    action = "30min · " + action
+    key_label = "30min · " + key_label
+
     return {
         "name": name,
         "code": sym,
@@ -399,9 +404,13 @@ def build(data):
     rk = rank(data["indices"])
     names = [x["name"] for x in rk]
     data["rank"] = names
+    # 2026-12-09：结论必须把日线与 30min 分开写（用户指出的口径问题）。
+    # 「大盘下跌趋势里的弱反弹」把两个级别压成了一句：日线其实是中枢内震荡（不是趋势），
+    # 30min 才是反弹。混级别会让读者把 30min 的 2 买当成日线转多。
     data["conclusion"] = (
-        f"大盘下跌趋势里的弱反弹，双创分化：{names[0]} 最强、{names[-1]} 最弱。"
-        f"防守、不追，下一交易日只盯四个数。"
+        f"级别分开看：日线中枢内震荡（不是趋势），30min 反弹、等中枢上沿收盘确认。"
+        f"双创分化：{names[0]} 最强、{names[-1]} 最弱。"
+        f"防守、不追，下一交易日只盯四个数（30min 口径）。"
     )
     data["key_levels"] = [{
         "name": it["name"], "code": it["code"], "key": it["key"], "label": it["key_label"]
@@ -556,7 +565,7 @@ def render(data):
 
   <section class="tablewrap">
     <table>
-      <thead><tr><th>指数</th><th>道氏（日线）</th><th>缠论（30min 中枢）</th><th>斐波那契（本轮摆动）</th><th>下一交易日动作</th></tr></thead>
+      <thead><tr><th>指数</th><th>道氏（日线）</th><th>缠论（30min 中枢）</th><th>斐波那契（30min 摆动）</th><th>下一交易日动作（30min 口径）</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>
   </section>
