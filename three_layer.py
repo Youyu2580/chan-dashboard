@@ -273,7 +273,10 @@ def compute(sym, name):
             n2 = prevs[0]
             down["next"] = "30min 中枢 %.2f~%.2f" % (n2["zd"], n2["zg"])
 
-    last_low = float(df30["low"].tail(8).min())
+    # 2026-12-09：本波低点取最近 5 个交易日（40 根 30min）。tail(8) 只覆盖当日，
+    # 12-07 的 3578.00 会被漏掉、页面只报 12-08 的 3583.17——用户按 3583 核对会少看 5 点，
+    # 且「跌破 3583」与「跌破 3578」是两个完全不同的位置。
+    last_low = float(df30["low"].tail(40).min())
     last_high = float(df30["high"].tail(8).max())
     f382, f5, f618 = fib["levels"][0.382], fib["levels"][0.5], fib["levels"][0.618]
 
@@ -314,7 +317,7 @@ def compute(sym, name):
                           f"跌破 {last_low:.2f} 看下沿 {down['zd']:.2f}")
                 key_label = f"下方中枢 {down['zd']:.0f}~{down['zg']:.0f}（现价在内）"
             elif low_in:
-                action = (f"{zd:.2f} 下方不追；最近低点 {last_low:.2f} 已探进下方中枢 "
+                action = (f"{zd:.2f} 下方不追；本波低点 {last_low:.2f} 已探进下方中枢 "
                           f"{down['zd']:.2f}~{down['zg']:.2f}，跌破 {last_low:.2f} 看下沿 {down['zd']:.2f}")
                 key_label = f"下方中枢 {down['zd']:.0f}~{down['zg']:.0f}（低点已探入）"
             else:
