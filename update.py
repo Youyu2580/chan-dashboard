@@ -792,10 +792,17 @@ def verdict_of(j):
             # 突破位，可它落在当前中枢（1375.51~1414.90）内部——站上它仍在中枢里。
             if upper and upper["zd"] >= g_trig:
                 g_trig = round(upper["zd"], 2)
-            return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
-                      "价格在日线中枢上方，结构未坏；30min 中枢 %.2f~%.2f" % (cur["zd"], cur["zg"]),
-                      "持有；回踩 %.2f 不破可加，收盘破 %.2f 撤" % (cur["zd"], g_inv),
-                      g_trig, "日线中枢上方", inv=g_inv, addz=round(cur["zd"], 2))
+            v = mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
+                   "价格在日线中枢上方，结构未坏；30min 中枢 %.2f~%.2f" % (cur["zd"], cur["zg"]),
+                   "持有；回踩 %.2f 不破可加，收盘破 %.2f 撤" % (cur["zd"], g_inv),
+                   g_trig, "日线中枢上方", inv=g_inv, addz=round(cur["zd"], 2))
+            # 2026-12-11：绿档也统一口径——中枢上沿只算「转强」，不追；加仓只认回踩下沿不破。
+            v["say"] = ("日线中枢上方持有；30min 中枢 %.2f~%.2f，回踩下沿 %.2f 不破才加，"
+                        "收盘破 %.2f 撤。" % (cur["zd"], cur["zg"], cur["zd"], g_inv))
+            v["achip"] = ("A(30min) 站上 %.2f 只算转强，不追；回踩 %.2f 不破才加 1/3"
+                          % (g_trig, cur["zd"]))
+            v["bchip"] = "B 回踩 %.2f 不破可加，收盘破 %.2f 撤" % (cur["zd"], g_inv)
+            return v
         return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                   "价格在日线中枢上方，结构未坏", "持有；回踩中枢上沿可加", add, "日线中枢上方")
     if light == "red":
@@ -828,6 +835,7 @@ def verdict_of(j):
             call = "；".join([fixed_s, zs_txt + " 已跌破（下方承接 %.2f / 失效 %.2f）" % (sup, inv2)])
             v = mk("30min", "idle", act, ttl, call, size, round(sup, 2),
                    "跌破当日中枢下沿", inv=inv2, addz=round(sup, 2))
+            v["say"] = "跌破当日中枢下沿 %.2f，等回踩承接 %.2f 不破再谈。" % (zd, sup)
             v["achip"] = "A(30min) 回踩承接：%.2f 不破再谈，收盘破 %.2f 走坏" % (sup, inv2)
             v["bchip"] = "B 当日中枢 %.2f~%.2f 已跌破：先看下方 %.2f" % (zd, zg, sup)
             v["note"] = fixed_s + "；跌破中枢下沿，原中枢内盘整结构走坏。"
@@ -839,6 +847,8 @@ def verdict_of(j):
             call = "；".join([fixed_s, zs_txt + "；现价 %.2f 在中枢内=盘整，第16课不参与" % close,
                              "三买条件：收盘站上 %.2f 且 5min 回抽不破 %.2f" % (zg, zg)])
             v = mk("30min", "idle", act, ttl, call, size, zg, "中枢内盘整", inv=inv, addz=zd)
+            v["say"] = "现价 %.2f 在当日中枢 %.2f~%.2f 内=盘整；不追，等站上 %.2f 且 5min 回抽不破。" % (
+                close, zd, zg, zg)
             v["achip"] = "A(30min) 三买：收盘站上 %.2f 且 5min 回抽不破，才加 1/3" % zg
             v["bchip"] = ("B 当日中枢 %.2f~%.2f：站上 %.2f 转强、跌破 %.2f 转弱"
                           % (zd, zg, zg, zd)
@@ -850,6 +860,7 @@ def verdict_of(j):
         size = "收盘站上 %.2f，5min 回抽不破 %.2f 才加 1/3" % (zg, zg)
         call = "；".join([fixed_s, zs_txt + "；现价 %.2f 已站上上沿，三买等回抽不破" % close])
         v = mk("30min", "idle", act, ttl, call, size, zg, "站上中枢上沿", inv=inv, addz=zg)
+        v["say"] = "已站上 %.2f，等 5min 回抽不破 %.2f 再加。" % (zg, zg)
         v["achip"] = "A(30min) 三买确认：5min 回抽不破 %.2f 加 1/3" % zg
         v["bchip"] = "B 站上 %.2f 但回抽跌破 %.2f 就还不算三买，别追" % (zg, zg)
         v["note"] = fixed_s + "；已站上中枢上沿，等次级别回抽不破再加。"
@@ -1818,6 +1829,7 @@ document.querySelectorAll('.tab').forEach(function(b){
                       "trig": vd.get("trigger"), "sup": vd.get("add_zone"),
                       "inv": vd.get("invalidate"), "act": vd.get("act"),
                       "size": vd.get("size"), "down": vd.get("down_zs"),
+                      "say": vd.get("say"),
                       "achip": vd.get("achip"), "bchip": vd.get("bchip"),
                       "note": vd.get("note"),
                       "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
