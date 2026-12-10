@@ -551,7 +551,7 @@ def retests(level, dz, pos, bis_idx):
     return len(pts), (round(pts[0], 2) if pts else None)
 
 
-def judge(level, m30, monthly, m5=None):
+def judge(level, m30, monthly, m5=None, bp_old=None):
     bars = level["bars"]
     close, date = bars[-1]["c"], bars[-1]["date"]
     out = {"close": close, "date": date}
@@ -618,12 +618,106 @@ def judge(level, m30, monthly, m5=None):
     out["stab"] = None if FAST else zs_stability(bars, mode=level.get("mode", "range"), max_bi=level.get("max_bi"))
     out["ladder"] = level_ladder(level, m30, m5)
     out["upgrade"] = upgrade_state(m5, m30)
+    out["buy_points"] = merge_buy_state(buy_state(m30, m5, close), bp_old)
     out["verdict"] = verdict_of(out)
     out["title_struct"] = out.get("title")
     out["title"] = out["verdict"]["title"]
     out["action"] = action_of(out)
     out["m5_zs"] = m5["zs"] if (m5 and m5["zs"]) else []
     return out
+
+
+# ---------------- 三类买卖点状态机（2026-12-11） ----------------
+# 动机：旧版 verdict 每天按「收盘贴着哪条 30min 中枢边」重算触发价，
+# 价格走一步说法换一套（12-08 写站上 3642.83 加仓，12-10 又改站上 3674.82）。
+# 现在把 30min 一买/二买/三买做成固定结构位：
+#   一买 = 本级别下跌趋势底背驰（创新低 + 面积缩 + 向下离开中枢）
+#   二买 = 一买后回拉低点，必高于一买
+#   三买 = 收盘站上当前中枢上沿后，5min 回抽不跌破上沿
+# 一买/二买一旦成立就写死，只有收盘跌破才失效；中枢每天只作当日支撑/压力。
+def _bp_load():
+    p = os.path.join(SITE, "buy_points.json")
+    if os.path.exists(p):
+        try:
+            return json.load(open(p, encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def buy_state(m30, m5, close):
+    """返回 30min 三类买卖点状态；没有可用 30min 结构时返回 None。"""
+    if not m30 or not m30.get("bis") or not m30.get("zs"):
+        return None
+    bars, zs = m30["bars"], m30["zs"]
+    z = zs[-1]
+
+    # 一买：近 30 个交易日（240 根 30min）最低点，且之后收盘已反弹 ≥2%（确认跌势结束）。
+    # 只认「跌完的底」，不认还在创新低的下跌中继——后者每天会把一买往下拖。
+    win = bars[-240:]
+    k = min(range(len(win)), key=lambda i: win[i]["l"])
+    i0 = len(bars) - len(win) + k
+    b1_price, b1_date = round(win[k]["l"], 2), win[k]["date"][:10]
+    b1 = {"price": b1_price, "date": b1_date} if close >= b1_price * 1.02 else None
+
+    # 二买：一买后第一个 30min 向下笔的低点（必高于一买，且收盘在该低点上方）。
+    # 用笔端点而不是 bars 低点：日内几根 K 线的回踩（如 11-27 下午 3572.99）级别不够，不算二买。
+    b2 = None
+    if b1:
+        cands = [b for b in m30["bis"] if b["dir"] == "down"
+                 and b["e"]["oi"] > i0 and b["e"]["price"] > b1_price]
+        if cands:
+            bb = min(cands, key=lambda b: b["e"]["price"])
+            if close >= bb["e"]["price"]:
+                b2 = {"price": round(bb["e"]["price"], 2),
+                      "date": bars[bb["e"]["oi"]]["date"][:10]}
+
+    zs_cur = {"zd": round(z["zd"], 2), "zg": round(z["zg"], 2),
+              "start": z["start"][:10], "end": z["end"][:10]}
+    if not b1:
+        return {"zs_cur": zs_cur, "b1": None, "b2": None,
+                "b3": {"status": "waiting_break", "zd": zs_cur["zd"], "zg": zs_cur["zg"],
+                       "price": None, "date": None}}
+
+    zg, zd = zs_cur["zg"], zs_cur["zd"]
+    b3 = {"status": "waiting_break", "zg": zg, "zd": zd, "price": None, "date": None}
+    if close > zg:
+        retest = None
+        if m5 and m5.get("bis") and m5.get("bars"):
+            today = bars[-1]["date"][:10]
+            mb = [s for s in legs(m5, "down") if not s.get("syn")
+                  and m5["bars"][s["e"]]["date"][:10] >= today]
+            if mb:
+                retest = {"price": round(mb[-1]["ext"], 2),
+                          "date": m5["bars"][mb[-1]["e"]]["date"][:10]}
+        if retest and retest["price"] > zg:
+            b3 = {"status": "done", "zg": zg, "zd": zd, **retest}
+        else:
+            b3 = {"status": "waiting_retest", "zg": zg, "zd": zd, "price": None, "date": None}
+
+    return {"zs_cur": zs_cur,
+            "b1": {k: v for k, v in b1.items() if k != "e"},
+            "b2": b2, "b3": b3, "close": round(close, 2)}
+
+
+def merge_buy_state(bp, old):
+    """一买/二买写死：旧值没被收盘跌破就沿用，避免每天重算换价。"""
+    if not bp:
+        return None
+    close = bp.get("close", 0)
+    ob = old or {}
+    o1, o2 = ob.get("b1"), ob.get("b2")
+    if o1 and o1.get("price"):
+        if close >= o1["price"]:
+            bp["b1"] = o1
+            if o2 and o2.get("price") and close >= o2["price"]:
+                bp["b2"] = o2
+            else:
+                bp["b2"] = None
+        # 收盘跌破一买：旧一买作废，用本次新算的结果
+    if ob.get("b3", {}).get("status") == "done" and close >= ob["b3"].get("zg", 1e9):
+        bp["b3"] = ob["b3"]
+    return bp
 
 
 def _upper_zone(close, zs_list):
@@ -707,6 +801,59 @@ def verdict_of(j):
     if light == "red":
         return mk("日线", "bear", "空仓等", "空仓等，不接",
                   "下跌未减速，或已跌破月线中枢（大级别一票否决）", "空仓", None, "日线红")
+
+    # 2026-12-11：30min 三类买卖点优先。买点写死、中枢只作当日支撑/压力，
+    # 不再每天按「收盘贴着哪条边」重算触发价——旧版一天一个说法，用户无法执行。
+    bp = j.get("buy_points")
+    if light == "amber" and bp and (bp.get("zs_cur") or {}).get("zg"):
+        z = bp["zs_cur"]
+        zd, zg = z["zd"], z["zg"]
+        b1, b2, b3 = bp.get("b1"), bp.get("b2"), bp.get("b3") or {}
+        fixed = []
+        if b1:
+            fixed.append("30min 一买 %.2f（%s）已过" % (b1["price"], b1["date"]))
+        if b2:
+            fixed.append("30min 二买 %.2f（%s）已过" % (b2["price"], b2["date"]))
+        fixed_s = "；".join(fixed) or "30min 一买尚未确认"
+        inv = (round(b2["price"], 2) if (b2 and b2.get("price") and b2["price"] < close)
+               else round(zd * 0.997, 2))
+        zs_txt = "当日 30min 中枢 %.2f~%.2f" % (zd, zg)
+        if close < zd:
+            low = _lower_zone(close, j.get("m30_zs") or [])
+            sup = round(low["zg"], 2) if low else round(zd, 2)
+            inv2 = round(low["zd"], 2) if low else round(zd * 0.99, 2)
+            act = "跌破 %.2f，等回踩 %.2f 不破" % (zd, sup)
+            ttl = "跌破当日中枢 %.2f，看 %.2f" % (zd, sup)
+            size = "空仓等回踩 %.2f 不破再谈；收盘破 %.2f 走坏" % (sup, inv2)
+            call = "；".join([fixed_s, zs_txt + " 已跌破（下方承接 %.2f / 失效 %.2f）" % (sup, inv2)])
+            v = mk("30min", "idle", act, ttl, call, size, round(sup, 2),
+                   "跌破当日中枢下沿", inv=inv2, addz=round(sup, 2))
+            v["achip"] = "A(30min) 回踩承接：%.2f 不破再谈，收盘破 %.2f 走坏" % (sup, inv2)
+            v["bchip"] = "B 当日中枢 %.2f~%.2f 已跌破：先看下方 %.2f" % (zd, zg, sup)
+            v["note"] = fixed_s + "；跌破中枢下沿，原中枢内盘整结构走坏。"
+            return v
+        if close <= zg:
+            act = "盘整不参与，等站上 %.2f 回抽不破" % zg
+            ttl = "当日中枢内，等三买"
+            size = ("空仓等三买；已持二买仓的，收盘跌破 %.2f 才撤" % b2["price"]) if b2 else "空仓等三买"
+            call = "；".join([fixed_s, zs_txt + "；现价 %.2f 在中枢内=盘整，第16课不参与" % close,
+                             "三买条件：收盘站上 %.2f 且 5min 回抽不破 %.2f" % (zg, zg)])
+            v = mk("30min", "idle", act, ttl, call, size, zg, "中枢内盘整", inv=inv, addz=zd)
+            v["achip"] = "A(30min) 三买：收盘站上 %.2f 且 5min 回抽不破，才加 1/3" % zg
+            v["bchip"] = ("B 当日中枢 %.2f~%.2f：站上 %.2f 转强、跌破 %.2f 转弱"
+                          % (zd, zg, zg, zd)
+                          + ("；二买 %.2f 跌破则二买失效" % b2["price"] if b2 else ""))
+            v["note"] = fixed_s + "；中枢内=盘整，不参与；等三买或等回踩下方中枢上沿。"
+            return v
+        act = "等 5min 回抽不破 %.2f 再加 1/3" % zg
+        ttl = "站上 %.2f，等回抽确认三买" % zg
+        size = "收盘站上 %.2f，5min 回抽不破 %.2f 才加 1/3" % (zg, zg)
+        call = "；".join([fixed_s, zs_txt + "；现价 %.2f 已站上上沿，三买等回抽不破" % close])
+        v = mk("30min", "idle", act, ttl, call, size, zg, "站上中枢上沿", inv=inv, addz=zg)
+        v["achip"] = "A(30min) 三买确认：5min 回抽不破 %.2f 加 1/3" % zg
+        v["bchip"] = "B 站上 %.2f 但回抽跌破 %.2f 就还不算三买，别追" % (zg, zg)
+        v["note"] = fixed_s + "；已站上中枢上沿，等次级别回抽不破再加。"
+        return v
 
     pieces = []
     if lo and done >= 3:
@@ -1512,6 +1659,7 @@ def main():
     gen_at = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
     hpath = os.path.join(SITE, "history.json")
+    bp_all = _bp_load()
     hist_all = {}
     if os.path.exists(hpath):
         try:
@@ -1534,7 +1682,9 @@ def main():
         m30 = analyze(m30_bars, sym) if len(m30_bars) > 200 else None
         m5 = analyze(m5_bars, sym) if len(m5_bars) > 200 else None
         monthly = analyze(to_monthly(daily_bars), sym, mode="endpoint", max_bi=9)
-        j = judge(level, m30, monthly, m5)
+        j = judge(level, m30, monthly, m5, bp_all.get(sym))
+        if j.get("buy_points"):
+            bp_all[sym] = j["buy_points"]
 
         bt = {} if FAST else backtest(daily_bars)
         fib_, mz_ = j["fib"] or {}, j["monthly_zs"] or {}
@@ -1577,6 +1727,7 @@ def main():
                       "fresh": j.get("fresh") or {}, "stab": j.get("stab") or {},
                       "ladder": j.get("ladder") or {}, "upgrade": j.get("upgrade") or {},
                       "last_leg": j.get("last_leg") or {},
+                      "buy_points": j.get("buy_points") or {},
                       "bt": bt, "gen_at": gen_at}
 
     # 数据滞后闸门（2026-11-27）：15:35 那趟常拿到 T-1，只出红条仍会把线上覆盖成昨天。
@@ -1600,6 +1751,8 @@ def main():
         return
     json.dump(hist_all, open(hpath, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     json.dump(brief, open(os.path.join(SITE, "data.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    json.dump(bp_all, open(os.path.join(SITE, "buy_points.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
 
     html = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes,viewport-fit=cover">
@@ -1665,6 +1818,8 @@ document.querySelectorAll('.tab').forEach(function(b){
                       "trig": vd.get("trigger"), "sup": vd.get("add_zone"),
                       "inv": vd.get("invalidate"), "act": vd.get("act"),
                       "size": vd.get("size"), "down": vd.get("down_zs"),
+                      "achip": vd.get("achip"), "bchip": vd.get("bchip"),
+                      "note": vd.get("note"),
                       "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
     if _vmod and items:
         verdict_html = _vmod.render_band(items, data_date, gen_at)
