@@ -104,10 +104,15 @@ def row_html(d):
     a_bw = "，带宽 %.2f%%%s" % (abs(aw) * 100, " 只认收盘" if abs(aw) < 0.02 else "")
     # 2026-12-09：chip 必须带级别。触发/失效位全部取自 30min 中枢（绿档除外），
     # 不标级别会被读成日线结论——用户原话「给结论的时候还要加上级别」。
-    a_chip = ('A(30min) 突破 收盘&gt;%.2f 加 1/3（回踩不破 %.2f 持有）'
-              '｜止损 收盘&lt;%.2f%s' % (trig, trig, inv, a_bw))
+    a_chip = d.get("achip") or ('A(30min) 突破 收盘&gt;%.2f 加 1/3（回踩不破 %.2f 持有）'
+                                '｜止损 收盘&lt;%.2f%s' % (trig, trig, inv, a_bw))
     down = d.get("down") or {}
-    if sup < d["price"]:
+    if d.get("bchip"):
+        # 2026-12-11：三类买卖点状态机自己给 chips（买点写死、中枢只作当日支撑/压力），
+        # 不再按「触发/承接」旧模板重新拼，避免同一天两种说法。
+        b_chip = d["bchip"]
+        note = d.get("note") or ""
+    elif sup < d["price"]:
         w = inv / sup - 1
         bw = "，带宽 %.2f%%%s" % (abs(w) * 100, " 只认收盘" if abs(w) < 0.02 else "")
         if down.get("zg") and abs(down["zg"] - sup) < 0.005:
@@ -131,7 +136,7 @@ def row_html(d):
         note = ("A/B 互斥：站不上 %.2f，承接位 %.2f 还在现价上方，不挂单；"
                 "站上了，只在 %.2f 上方做。" % (trig, sup, trig))
     if d.get("size"):
-        note += "｜仓位口径：%s" % d["size"]
+        note = (note + "｜" if note else "") + "仓位口径：%s" % d["size"]
     size_txt = "首笔 1/3 仓 · 今日可买 %s" % ("1/3" if gt < -0.005 else "0")
     chips = (
         '<span class="vchip trig">%s</span>'
