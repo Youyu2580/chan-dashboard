@@ -2,7 +2,7 @@ name: daily
 
 on:
   schedule:
-    # 北京时间 15:35–22:35 每小时一趟（UTC 07:35–14:35，8 次/天）：GitHub 定时任务会延迟甚至整轮丢跑，多放触发点，任一趟成功即发布；数据没更新时闸门会跳过。
+    # 北京时间 15:35（UTC 07:35）；GitHub 定时会延迟/丢，Worker 15:45/18:45 兜底。
     - cron: "35 7 * * 1-5"
   workflow_dispatch:
 
@@ -18,6 +18,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.pub.outputs.published }}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,25 +33,38 @@ jobs:
       - name: build site
         run: python update.py
 
+      - name: check publish
+        id: pub
+        run: |
+          if [ -f .published ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: build three-layer
+        if: steps.pub.outputs.published == 'true'
         run: python three_layer.py
 
       - name: persist history
+        if: steps.pub.outputs.published == 'true'
         run: |
           git config user.name "chan-bot"
           git config user.email "chan-bot@users.noreply.github.com"
-          git add site/history.json site/data.json site/buy_points.json || true
+          git add site/history.json site/data.json site/buy_points.json site/index.html site/three-layer.html site/three_layer.json site/chart_*.png || true
           if ! git diff --staged --quiet; then
             git commit -m "history: $(date -u +%F)"
             git push
           fi
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.pub.outputs.published == 'true'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.published == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
