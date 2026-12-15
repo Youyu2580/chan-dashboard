@@ -105,6 +105,27 @@ def get_5m(symbol):
     return []
 
 
+def market_date():
+    """最近一个交易日的日期（新浪快照）；盘中也返回当天，用于盘中发布闸门。"""
+    try:
+        req = urllib.request.Request("https://hq.sinajs.cn/list=sh000001", headers=UA)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            txt = r.read().decode("gbk", "replace")
+        f = txt.split('"')[1].split(",")
+        if len(f) > 30 and f[30]:
+            return f[30]
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request("https://qt.gtimg.cn/q=sh000001", headers=UA)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            f = r.read().decode("gbk", "replace").split('"')[1].split("~")
+        t = f[30][:8]
+        return "%s-%s-%s" % (t[:4], t[4:6], t[6:8])
+    except Exception:
+        return None
+
+
 def to_monthly(daily):
     groups, order = {}, []
     for b in daily:
@@ -288,21 +309,30 @@ def vol_state(bars, n=5):
     return {"ratio": round(ratio, 2), "chg": round(chg, 2), "quad": q, "note": txt, "cls": cls}
 
 
-def freshness(bars):
-    """数据新鲜度：最后一根日线是否就是最近一个交易日（15:35 那次跑常拿到 T-1）。"""
+def freshness(bars, want=None):
+    """数据新鲜度：最后一根日线是否就是最近一个交易日。
+
+    2026-12-16：want 优先用新浪快照的最近交易日（节假日不会误判成滞后；
+    盘中快照是当天、日线还是 T-1，会直接判滞后）；last>want 也属于异常，
+    不能因为 b-a 为负、range(0) 就当成 lag=0。
+    """
     last = bars[-1]["date"][:10]
-    now = datetime.now(timezone(timedelta(hours=8)))
-    d = now if now.hour >= 15 else now - timedelta(days=1)
-    while d.weekday() >= 5:
-        d = d - timedelta(days=1)
-    want = d.strftime("%Y-%m-%d")
+    if not want:
+        now = datetime.now(timezone(timedelta(hours=8)))
+        d = now if now.hour >= 15 else now - timedelta(days=1)
+        while d.weekday() >= 5:
+            d = d - timedelta(days=1)
+        want = d.strftime("%Y-%m-%d")
     lag = 0
     if last != want:
         try:
             a = datetime.strptime(last, "%Y-%m-%d")
             b = datetime.strptime(want, "%Y-%m-%d")
-            lag = sum(1 for k in range(max(0, (b - a).days))
-                      if (a + timedelta(days=k)).weekday() < 5)
+            if last > want:
+                lag = 1
+            else:
+                lag = sum(1 for k in range(max(0, (b - a).days))
+                          if (a + timedelta(days=k)).weekday() < 5)
         except Exception:
             lag = 1
     return {"last": last, "want": want, "lag": lag, "ok": lag == 0}
@@ -551,7 +581,7 @@ def retests(level, dz, pos, bis_idx):
     return len(pts), (round(pts[0], 2) if pts else None)
 
 
-def judge(level, m30, monthly, m5=None, bp_old=None):
+def judge(level, m30, monthly, m5=None, bp_old=None, want=None):
     bars = level["bars"]
     close, date = bars[-1]["c"], bars[-1]["date"]
     out = {"close": close, "date": date}
@@ -614,7 +644,7 @@ def judge(level, m30, monthly, m5=None, bp_old=None):
     # ---- 2026-11-24 新增：缺口 / 量价 / 新鲜度 / 中枢稳定性 / 级别梯 / 升级状态机 ----
     out["gaps"] = gaps(bars)
     out["vol"] = vol_state(bars)
-    out["fresh"] = freshness(bars)
+    out["fresh"] = freshness(bars, want)
     out["stab"] = None if FAST else zs_stability(bars, mode=level.get("mode", "range"), max_bi=level.get("max_bi"))
     out["ladder"] = level_ladder(level, m30, m5)
     out["upgrade"] = upgrade_state(m5, m30)
@@ -684,9 +714,11 @@ def buy_state(m30, m5, close):
     if close > zg:
         retest = None
         if m5 and m5.get("bis") and m5.get("bars"):
-            today = bars[-1]["date"][:10]
+            # 2026-12-16：从当前 30min 中枢的结束日往后找回抽，而不是只看“今天”。
+            # 突破日之后的 5min 下笔如果次日才确认，旧逻辑会永久漏掉三买。
+            since = z["end"][:10]
             mb = [s for s in legs(m5, "down") if not s.get("syn")
-                  and m5["bars"][s["e"]]["date"][:10] >= today]
+                  and m5["bars"][s["e"]]["date"][:10] >= since]
             if mb:
                 retest = {"price": round(mb[-1]["ext"], 2),
                           "date": m5["bars"][mb[-1]["e"]]["date"][:10]}
@@ -778,7 +810,7 @@ def verdict_of(j):
                 "trigger": trigger,
                 "invalidate": invalid if inv is None else inv,
                 "add_zone": add if addz is None else addz, "why": why,
-                "down_zs": down}
+                "buy": False, "down_zs": down}
 
     if light == "green":
         # 2026-12-03：绿档的 A 触发取"上方中枢下沿/当前 30min 上沿"中更近者（与关键位同源），
@@ -995,6 +1027,8 @@ def consistency(j):
         return "触发价 %.2f 不高于失效价 %.2f，区间反了" % (t, i)
     if v.get("add_zone") and i and v["add_zone"] <= i:
         return "加仓位 %.2f 低于失效价 %.2f" % (v["add_zone"], i)
+    if v.get("buy") and not str(v.get("act") or "").startswith(("可买", "加仓")):
+        return "buy 标记与动作不一致（%s）" % (v.get("act") or "")
     return None
 
 
@@ -1038,7 +1072,9 @@ def light_of_bars(bars):
     mo = analyze(to_monthly(bars), mode="endpoint", max_bi=9)
     mz = mo["zs"][-1] if mo["zs"] else None
     ok = (mz is None) or (close > mz["zg"])
-    return light_of_levels(lv, dz, pos, leg_state(lv, "down"), mz, ok)[0]
+    mpos = ("无中枢" if mz is None
+            else ("上方" if close > mz["zg"] else ("下方" if close < mz["zd"] else "内")))
+    return light_of_levels(lv, dz, pos, leg_state(lv, "down"), mz, ok, mpos)[0]
 
 
 def narrative(j, level):
@@ -1491,7 +1527,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
         m30_txt = "最后中枢 %.0f~%.0f" % (z["zd"], z["zg"])
     if mz:
         if j["close"] > mz["zg"]:
-            month_txt = "月线中枢 %.0f~%.0f（在上方）" % (mz["zd"], mz["zg"])
+            month_txt = "月线中枢 %.0f~%.0f（价格在其上方）" % (mz["zd"], mz["zg"])
         elif j["close"] < mz["zd"]:
             month_txt = "月线中枢 %.0f~%.0f（跌破下沿，大级别转弱）" % (mz["zd"], mz["zg"])
         else:
@@ -1505,7 +1541,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     if fresh and not fresh.get("ok"):
         fresh_html = ('<div class="card" style="border-left:4px solid #c0392b">'
                       '<h2>数据滞后</h2><div class="line">最后一根日线是 <b>%s</b>，按交易日应为 <b>%s</b>'
-                      '（落后约 %d 个交易日）。15:35 那次常拿到 T-1，等 16:35 那次覆盖；'
+                      '（落后约 %d 个交易日）。下一趟（15:45/18:45）覆盖；'
                       '动手前先看这里的日期。</div></div>' % (fresh.get("last"), fresh.get("want"), fresh.get("lag")))
 
     lad = j.get("ladder") or {}
@@ -1535,7 +1571,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                 r["pzd"], r["pzg"], r.get("ppos", ""), abs(r.get("pdist", 0)))
         elif r.get("pzd") is not None:
             pz = '<span style="color:#9a9aa0">远端 %.2f~%.2f（%+.1f%%）</span>' % (
-                r["pzd"], r["pzg"], -abs(r.get("pdist", 0)))
+                r["pzd"], r["pzg"], r.get("pdist", 0))
         else:
             pz = '<span style="color:#9a9aa0">—</span>'
         lad_rows += ('<tr><td>%s</td><td class="n">%.2f~%.2f</td>'
@@ -1570,11 +1606,25 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     # 缺口：非缠论口径，只作一行旁证挂在级别梯下面，不占卡片、不进判定
     gp = j.get("gaps") or []
     if gp:
-        gp_txt = "、".join("%.2f~%.2f" % (g["lo"], g["hi"]) for g in gp[:3])
+        _gc = j["close"]
+        gaps_up = [g for g in gp if g["lo"] > _gc]
+        gaps_dn = [g for g in gp if g["hi"] < _gc]
+
+        def _gap_txt(items):
+            return ("、".join("%.2f~%.2f" % (g["lo"], g["hi"]) for g in items[:3])
+                    + (" 等" if len(items) > 3 else ""))
+
+        parts = []
+        if gaps_up:
+            parts.append("上方 %d 道跳空未补（%s）" % (len(gaps_up), _gap_txt(gaps_up)))
+        if gaps_dn:
+            parts.append("下方 %d 道跳空未补（%s）" % (len(gaps_dn), _gap_txt(gaps_dn)))
+        if not parts:
+            parts.append("跨现价/无明确侧跳空 %d 道" % len(gp))
         gap_note = ('<div style="font-size:11.5px;color:#9a9aa0;margin-top:6px;line-height:1.6">'
-                    '旁证（<b>非缠论口径</b>，不进判定）：上方另有 %d 道跳空未补 —— %s%s。'
+                    '旁证（<b>非缠论口径</b>，不进判定）：%s。'
                     '缠论里缺口只用于线段划分的特征序列，不是目标位；本站判定只看中枢。</div>'
-                    % (len(gp), gp_txt, " 等" if len(gp) > 3 else ""))
+                    % "；".join(parts))
     else:
         gap_note = ""
     ladder_html = ladder_html.replace("<!--GAP-->", gap_note)
@@ -1667,7 +1717,24 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
 
 def main():
     os.makedirs(SITE, exist_ok=True)
-    gen_at = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    now = datetime.now(timezone(timedelta(hours=8)))
+    gen_at = now.strftime("%Y-%m-%d %H:%M")
+    # 2026-12-16：发布标记。只有真正写完全部文件才写；workflow 读它决定
+    # 是否部署——避免 update.py 因数据滞后/自检失败 return 后，Pages 把仓库里
+    # 旧版 site/index.html 当成新站点发布。
+    pub = os.path.join(BASE, ".published")
+    if os.path.exists(pub):
+        try:
+            os.remove(pub)
+        except Exception:
+            pass
+    mdate = market_date()
+    today = now.strftime("%Y-%m-%d")
+    if (mdate == today and now.strftime("%H%M") < "1505"
+            and os.environ.get("CHAN_ALLOW_INTRADAY") != "1"):
+        print("未收盘（%s），本轮不发布，保留上一版；15:05 后再跑。"
+              % now.strftime("%H:%M"), file=sys.stderr)
+        return
 
     hpath = os.path.join(SITE, "history.json")
     bp_all = _bp_load()
@@ -1682,10 +1749,12 @@ def main():
 
     tabs, panels, brief = [], [], {}
     alerts = []
+    missing = []
     for sym, name in INDICES:
         daily_bars = get_daily(sym)
         if len(daily_bars) < 300:
             print("skip", sym, "no data", file=sys.stderr)
+            missing.append(sym)
             continue
         m30_bars = get_30m(sym)
         m5_bars = get_5m(sym)
@@ -1693,7 +1762,7 @@ def main():
         m30 = analyze(m30_bars, sym) if len(m30_bars) > 200 else None
         m5 = analyze(m5_bars, sym) if len(m5_bars) > 200 else None
         monthly = analyze(to_monthly(daily_bars), sym, mode="endpoint", max_bi=9)
-        j = judge(level, m30, monthly, m5, bp_all.get(sym))
+        j = judge(level, m30, monthly, m5, bp_all.get(sym), mdate)
         if j.get("buy_points"):
             bp_all[sym] = j["buy_points"]
 
@@ -1713,7 +1782,7 @@ def main():
 
         rows = hist_all.get(sym, [])
         row = {"date": j["date"], "close": round(j["close"], 2), "light": j["light"],
-               "title": j.get("title_struct") or j["title"]}
+               "title": j["title"], "struct": j.get("title_struct") or ""}
         rows = [h for h in rows if h.get("date") != row["date"]] + [row]
         hist_all[sym] = rows[-60:]
 
@@ -1741,12 +1810,17 @@ def main():
                       "buy_points": j.get("buy_points") or {},
                       "bt": bt, "gen_at": gen_at}
 
+    if missing:
+        print("有指数取数失败（%s），本轮不发布，保留上一版。"
+              % "、".join(missing), file=sys.stderr)
+        return
+
     # 数据滞后闸门（2026-11-27）：15:35 那趟常拿到 T-1，只出红条仍会把线上覆盖成昨天。
-    # 任一指数 lag>0 就不写任何文件、直接退出——保留上一版，发布权交给 16:35 那趟。
+    # 任一指数 lag>0 就不写任何文件、直接退出——保留上一版，发布权交给后面那趟。
     stale = [(v.get("name", k), (v.get("fresh") or {}).get("lag", 0), v.get("date"))
              for k, v in brief.items() if (v.get("fresh") or {}).get("lag", 0) > 0]
     if stale and os.environ.get("CHAN_ALLOW_STALE") != "1":
-        print("数据滞后（%s），本轮不发布，保留上一版；16:35 再跑。"
+        print("数据滞后（%s），本轮不发布，保留上一版；下一趟再跑。"
               % "；".join("%s 落后 %d 个交易日（最新 %s）" % (n, lag, d) for n, lag, d in stale),
               file=sys.stderr)
         return
@@ -1831,7 +1905,7 @@ document.querySelectorAll('.tab').forEach(function(b){
                       "size": vd.get("size"), "down": vd.get("down_zs"),
                       "say": vd.get("say"),
                       "achip": vd.get("achip"), "bchip": vd.get("bchip"),
-                      "note": vd.get("note"),
+                      "note": vd.get("note"), "buy": vd.get("buy"),
                       "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
     if _vmod and items:
         verdict_html = _vmod.render_band(items, data_date, gen_at)
@@ -1850,6 +1924,8 @@ document.querySelectorAll('.tab').forEach(function(b){
             .replace("__PANELS__", "".join(panels)))
     with open(os.path.join(SITE, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
+    with open(pub, "w", encoding="utf-8") as f:
+        f.write(gen_at)
     print("OK", gen_at, "|", " ; ".join("%s %s %.2f" % (v["name"], v["light"], v["close"]) for v in brief.values()))
 
 
