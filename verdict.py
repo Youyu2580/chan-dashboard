@@ -137,7 +137,9 @@ def row_html(d):
                 "站上了，只在 %.2f 上方做。" % (trig, sup, trig))
     if d.get("size"):
         note = (note + "｜" if note else "") + "仓位口径：%s" % d["size"]
-    size_txt = "首笔 1/3 仓 · 今日可买 %s" % ("1/3" if gt < -0.005 else "0")
+    # 2026-12-16：首笔仓位只认 verdict 的 buy 标记。支撑触发价在现价下方
+    # 不等于“今天可买”（上证 3585.22 一例）；空仓等回踩一律 0。
+    size_txt = "首笔 1/3 仓 · 今日可买 %s" % ("1/3" if d.get("buy") else "0")
     chips = (
         '<span class="vchip trig">%s</span>'
         '<span class="vchip addz">%s</span>'
