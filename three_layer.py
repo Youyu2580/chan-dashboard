@@ -75,6 +75,11 @@ def get_m30(sym, n=500):
 def chan(df):
     m = merge_inclusion(df)
     fx = find_fx(m)
+    # 2026-12-16：和主引擎同口径，把分型端点落到真正极值那根 K 线，
+    # 否则面积/日期起点会取到合并 K 线的第一根，与主看板的 30min 面积对不上。
+    bars = [{"date": r["date"], "h": float(r["high"]), "l": float(r["low"])}
+            for _, r in df.iterrows()]
+    fx = U.attach_extreme(bars, m, fx)
     bis = build_bi(fx)
     closed = [b for b in bis if not b.get("_open")]
     zs = build_zs(bis)
@@ -162,26 +167,37 @@ def m30_info(df):
 
     def bi_area(b):
         if not b:
-            return None, None
+            return None, None, 0, 0
         a = idx_of(df, b["s"]["date"])
         z = idx_of(df, b["e"]["date"])
         if a is None or z is None:
-            return None, None
-        return area_hist(hist, a, z, sign=-1), float(dif[z])
+            return None, None, 0, 0
+        seg = hist[a:z + 1]
+        vals = [float(x) for x in seg if x < 0]
+        # 2026-12-16：与主引擎同口径——DIF 取段内最小值，不是笔端点的值；
+        # 面积按段长归一，且同号柱 <3 根不参与比较（避免 0 面积/1 根绿柱被读成背驰）。
+        return sum(vals), float(min(dif[a:z + 1])), len(vals), z - a + 1
 
-    area, dif_end = bi_area(last_dn)
-    parea, pdif = bi_area(prev_dn)
+    area, dif_end, acnt, alen = bi_area(last_dn)
+    parea, pdif, pcnt, plen = bi_area(prev_dn)
+    new_extreme = bool(last_dn and prev_dn
+                       and last_dn["e"]["price"] < prev_dn["e"]["price"])
+    area_valid = acnt >= 3 and pcnt >= 3
 
     if area is None or parea is None:
         momentum = "未知"
-    elif abs(parea) < 1.0:
+    elif not new_extreme or not area_valid:
         momentum = "无底背驰"
-    elif area > parea and (pdif is None or dif_end > pdif):
-        momentum = "动能减弱"
-    elif area < parea and (pdif is None or dif_end < pdif):
-        momentum = "动能增强"
     else:
-        momentum = "动能混合"
+        area_shrink = (alen > 0 and plen > 0
+                       and abs(area) / alen < abs(parea) / plen * 0.85)
+        dif_shrink = dif_end is not None and pdif is not None and dif_end > pdif
+        if area_shrink and dif_shrink:
+            momentum = "动能减弱"
+        elif (not area_shrink) and (not dif_shrink):
+            momentum = "动能增强"
+        else:
+            momentum = "动能混合"
 
     return {
         "zs": zs[-1] if zs else None,
@@ -242,6 +258,17 @@ def compute(sym, name):
     mi = m30_info(df30)
     fib = swing_fib(df30)
     price = float(c[-1])
+    # 2026-12-16：首屏结论需要日线中枢位置，别再写死“日线中枢内”。
+    # 日线中枢必须用主引擎 analyze(mode=endpoint, max_bi=9)，不能沿用 chan_core
+    # 的 range 口径——上证的日线上沿会从 3701.59 变成 3679.27。
+    lv_d = U.analyze(dbars, sym, mode="endpoint", max_bi=9)
+    dz = lv_d["zs"][-1] if lv_d["zs"] else None
+    if dz and price > dz["zg"]:
+        daily_pos = "上方"
+    elif dz and price < dz["zd"]:
+        daily_pos = "下方"
+    else:
+        daily_pos = "内"
 
     z = mi["zs"]
     if z:
@@ -341,13 +368,17 @@ def compute(sym, name):
             action = f"{zg:.2f} 上方算强；跌破 {zg:.2f} 看 {fib_txt(n1, n2)}；站上 {f382:.1f} 才算修复"
             key_label = f"中枢上沿，跌破看 {fib_txt(n1, n2)}"
     else:
-        key = last_low if abs(last_low - zd) / zd < 0.01 else zd
+        if abs(last_low - zd) / zd < 0.01:
+            key = last_low
+            key_label = "本波低点（贴中枢下沿）"
+        else:
+            key = zd
+            key_label = "中枢下沿"
         if down:
             action = (f"中枢 {zd:.2f}-{zg:.2f} 内，等突破/跌破；跌破 {zd:.2f} 看下方中枢 "
                       f"{down['zd']:.2f}~{down['zg']:.2f}")
         else:
             action = f"中枢 {zd:.2f}-{zg:.2f} 内，等突破/跌破"
-        key_label = "中枢下沿"
 
     # 2026-12-09：动作与关键位全部是 30min 口径（中枢/下笔/斐波那契摆动都是 30min），
     # 统一加级别前缀，避免读者把动作当成日线级别的结论。
@@ -363,6 +394,9 @@ def compute(sym, name):
         "ma20": round(ma[20], 2),
         "ma60": round(ma[60], 2),
         "phase": dp["phase"],
+        "daily_pos": daily_pos,
+        "daily_zs": ({"zd": round(float(dz["zd"]), 2), "zg": round(float(dz["zg"]), 2)}
+                     if dz else None),
         "up_highs": [round(x, 2) for x in dp["up_highs"]],
         "down_lows": [round(x, 2) for x in dp["down_lows"]],
         "zs_zd": round(zd, 2),
@@ -407,23 +441,47 @@ def build(data):
     rk = rank(data["indices"])
     names = [x["name"] for x in rk]
     data["rank"] = names
-    # 2026-12-09：结论必须把日线与 30min 分开写（用户指出的口径问题）。
-    # 「大盘下跌趋势里的弱反弹」把两个级别压成了一句：日线其实是中枢内震荡（不是趋势），
-    # 30min 才是反弹。混级别会让读者把 30min 的 2 买当成日线转多。
+    # 2026-12-16：首屏结论/环境全部由当日数据生成，不再写死。
+    # 旧文案把“日线中枢内震荡”套给四个指数，创业板已在日线中枢下方时就是错的。
+    pos_cn = {"上方": "中枢上方", "下方": "中枢下方", "内": "中枢内"}
+    if all(it.get("daily_pos") == "内" for it in data["indices"]):
+        dline = "日线四指数都在中枢内（不是趋势）"
+    else:
+        dline = "日线：" + "、".join(
+            f"{it['name']}{pos_cn.get(it.get('daily_pos'), '')}" for it in data["indices"])
+    mline = "30min：" + "、".join(
+        f"{it['name']}{it.get('zs_pos')}" for it in data["indices"])
+    if any(it.get("zs_pos") == "中枢内" for it in data["indices"]):
+        mline += "；等中枢上沿收盘确认"
+    below60 = [it["name"] for it in data["indices"] if it["close"] < it["ma60"]]
+    defend = "防守、不追" if len(below60) == len(data["indices"]) else "按支撑/压力执行"
     data["conclusion"] = (
-        f"级别分开看：日线中枢内震荡（不是趋势），30min 反弹、等中枢上沿收盘确认。"
-        f"双创分化：{names[0]} 最强、{names[-1]} 最弱。"
-        f"防守、不追，下一交易日只盯四个数（30min 口径）。"
+        f"级别分开看。{dline}；{mline}。"
+        f"相对强弱：{names[0]} 最强、{names[-1]} 最弱。"
+        f"{defend}，下一交易日只盯四个数（30min 口径）。"
     )
     data["key_levels"] = [{
         "name": it["name"], "code": it["code"], "key": it["key"], "label": it["key_label"]
     } for it in data["indices"]]
 
     vols = [it["volr"] for it in data["indices"]]
-    data["env"] = (
-        f"量能未放大（volr {min(vols):.2f}-{max(vols):.2f}）；"
-        f"四指数都在 MA60 下方；{names[0]} 是唯一日线高低点抬高的。"
-    )
+    vol_txt = (f"量能未放大（volr {min(vols):.2f}-{max(vols):.2f}）"
+               if max(vols) < 1.0 else f"量能：volr {min(vols):.2f}-{max(vols):.2f}")
+    if len(below60) == len(data["indices"]):
+        ma_txt = "四指数都在 MA60 下方"
+    elif below60:
+        above = [it["name"] for it in data["indices"] if it["close"] >= it["ma60"]]
+        ma_txt = "站上 MA60：" + "、".join(above)
+    else:
+        ma_txt = "四指数都在 MA60 上方"
+    raises = [it["name"] for it in data["indices"] if it["phase"] == "高低点抬高"]
+    if len(raises) == 1:
+        raise_txt = f"{raises[0]} 是唯一日线高低点抬高的"
+    elif raises:
+        raise_txt = "日线高低点抬高：" + "、".join(raises)
+    else:
+        raise_txt = "日线没有高低点抬高的"
+    data["env"] = f"{vol_txt}；{ma_txt}；{raise_txt}。"
     return data
 
 
@@ -511,7 +569,7 @@ def render(data):
         down_txt = ("<br>下中枢 %.2f-%.2f" % (d["zd"], d["zg"])) if d else "<br>下中枢 —"
         rows += f"""
 <tr>
-  <td class="name">{it["name"]}<small>{it["code"]} · {it["close"]:.2f} · {it["chg5"]:+.2f}%</small></td>
+  <td class="name">{it["name"]}<small>{it["code"]} · {it["close"]:.2f} · 5日 {it["chg5"]:+.2f}%</small></td>
   <td><span class="{cls_phase(it["phase"])}"><b>{it["phase"]}</b></span><br>
       <span class="dim">高 {arrows(it["up_highs"])}<br>低 {arrows(it["down_lows"])}<br>MA20 {((it["close"]/it["ma20"]-1)*100):+.2f}% / MA60 {((it["close"]/it["ma60"]-1)*100):+.2f}%</span></td>
   <td><span class="{cls_pos(it["zs_pos"])}"><b>{it["zs_pos"]}</b></span><br>
@@ -528,7 +586,7 @@ def render(data):
         down_txt = ("下中枢 %.2f-%.2f" % (d["zd"], d["zg"])) if d else "下中枢 —"
         mcards += f"""
 <div class="m-card">
-  <div class="m-head"><b>{it["name"]}</b><span>{it["code"]} · {it["close"]:.2f} · {it["chg5"]:+.2f}%</span></div>
+  <div class="m-head"><b>{it["name"]}</b><span>{it["code"]} · {it["close"]:.2f} · 5日 {it["chg5"]:+.2f}%</span></div>
   <div class="m-tags"><span class="{cls_phase(it["phase"])}">{it["phase"]}</span><span class="{cls_pos(it["zs_pos"])}">{it["zs_pos"]}</span><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span></div>
   <div class="m-action">{it["action"]}</div>
   <details>
@@ -611,12 +669,22 @@ def main():
     def L(msg):
         print(f"[{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
 
+    now = datetime.now(TZ)
+    mdate = U.market_date()
+    if (mdate == now.strftime("%Y-%m-%d") and now.strftime("%H%M") < "1505"
+            and os.environ.get("CHAN_ALLOW_INTRADAY") != "1"):
+        L("未收盘，跳过三层页")
+        return
+
     try:
         idxs = []
         for sym, name in INDICES:
             L(f"fetch {sym} {name}")
             idxs.append(compute(sym, name))
         data = build({"indices": idxs})
+        if mdate and data["data_date"] < mdate:
+            L(f"日线数据 {data['data_date']} 落后 {mdate}，跳过三层页")
+            return
         tmp = OUT / "three_layer.json.tmp"
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, OUT / "three_layer.json")
