@@ -87,11 +87,17 @@ def row_html(d):
            % (act_label(d), d.get("lvl") or ""))
     body = "<b>%s</b>" % (d.get("say") or say_of(d))
 
-    # 结构不稳（红灯 / 还没形成可用中枢）：不给价位，只给动作，避免造出假买点
+    # 结构不稳（红灯 / 还没形成可用中枢）：不给买入触发，但给观察位/失效位。
+    # 2026-12-17：红灯不能只剩“空仓”，否则首屏表头的“触发·失效”落空，用户不知道何时该改主意。
     if not (trig and sup and inv) or sup <= inv:
+        chips = ""
+        if d.get("watch"):
+            chips += '<span class="vchip">%s</span>' % d["watch"]
+        chips += '<span class="vchip size">%s</span>' % (d.get("size") or "空仓，不设挂单")
+        note_html = ('<div class="vnote">%s</div>' % d["note"]) if d.get("note") else ""
         return (head + tag + body +
-                '<div class="vchips"><span class="vchip size">%s</span></div>'
-                '</div></div>' % (d.get("size") or "空仓，不设挂单"))
+                '<div class="vchips">%s</div>' % chips +
+                note_html + '</div></div>')
 
     gt = trig / d["price"] - 1
     gs = sup / d["price"] - 1
