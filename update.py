@@ -851,13 +851,13 @@ def verdict_of(j):
             if close < cur["zd"]:
                 watch_bits.append("回 30min 下沿 %.2f 才看" % cur["zd"])
             elif close <= cur["zg"]:
-                watch_bits.append("观察 30min 上沿 %.2f" % cur["zg"])
+                watch_bits.append("观察 30min 上沿 %.2f（收盘站上且5min回抽不破）" % cur["zg"])
             else:
                 watch_bits.append("跌破 30min 上沿 %.2f 才转弱" % cur["zg"])
         if monthly_break and mz:
-            watch_bits.append("转强 月线 %.2f" % mz["zd"])
+            watch_bits.append("转强 月线 %.2f（收盘）" % mz["zd"])
         elif daily_zd:
-            watch_bits.append("转强 日线 %.2f" % daily_zd)
+            watch_bits.append("转强 日线 %.2f（收盘）" % daily_zd)
         if cur and close > cur["zd"]:
             if low:
                 watch_bits.append("破 30min %.2f 看 %.2f~%.2f" % (cur["zd"], low["zd"], low["zg"]))
@@ -922,7 +922,8 @@ def verdict_of(j):
             v = mk("30min", "idle", act, ttl, call, size, zg, "中枢内盘整", inv=inv, addz=zd)
             v["say"] = "现价 %.2f 在当日中枢 %.2f~%.2f 内=盘整；不追，等站上 %.2f 且 5min 回抽不破。" % (
                 close, zd, zg, zg)
-            v["achip"] = "A(30min) 三买：收盘站上 %.2f 且 5min 回抽不破，才加 1/3" % zg
+            v["achip"] = ("A(30min) 三买：收盘站上 %.2f 且 5min 回抽不破，才加 1/3；"
+                          "新仓收盘跌破 %.2f 转弱" % (zg, zd))
             v["bchip"] = ("B 当日中枢 %.2f~%.2f：站上 %.2f 转强、跌破 %.2f 转弱"
                           % (zd, zg, zg, zd)
                           + ("；二买 %.2f 跌破则二买失效" % b2["price"] if b2 else ""))
@@ -934,7 +935,8 @@ def verdict_of(j):
         call = "；".join([fixed_s, zs_txt + "；现价 %.2f 已站上上沿，三买等回抽不破" % close])
         v = mk("30min", "idle", act, ttl, call, size, zg, "站上中枢上沿", inv=inv, addz=zg)
         v["say"] = "已站上 %.2f，等 5min 回抽不破 %.2f 再加。" % (zg, zg)
-        v["achip"] = "A(30min) 三买确认：5min 回抽不破 %.2f 加 1/3" % zg
+        v["achip"] = ("A(30min) 三买确认：5min 回抽不破 %.2f 加 1/3；"
+                      "新仓收盘跌破 %.2f 转弱" % (zg, zd))
         v["bchip"] = "B 站上 %.2f 但回抽跌破 %.2f 就还不算三买，别追" % (zg, zg)
         v["note"] = fixed_s + "；已站上中枢上沿，等次级别回抽不破再加。"
         return v
