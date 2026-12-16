@@ -38,6 +38,10 @@ INDICES = [
     ("sh000688", "科创50"),
 ]
 
+# 2026-12-17：网页展示行序固定为 上证 → 创业板 → 科创50 → 沪深300；
+# 相对强弱仍按数据算（rank 在重排之前先算好），不硬改强弱顺序。
+DISPLAY_ORDER = ["sh000001", "sz399006", "sh000688", "sh000300"]
+
 FIB_RATIOS = (0.382, 0.5, 0.618, 0.809)
 
 
@@ -441,6 +445,9 @@ def build(data):
     rk = rank(data["indices"])
     names = [x["name"] for x in rk]
     data["rank"] = names
+    # 2026-12-17：展示顺序固定；先用原始输入算 rank，再重排，避免平手时强弱顺序跟着变。
+    order = {code: i for i, code in enumerate(DISPLAY_ORDER)}
+    data["indices"].sort(key=lambda it: order.get(it["code"], 99))
     # 2026-12-16：首屏结论/环境全部由当日数据生成，不再写死。
     # 旧文案把“日线中枢内震荡”套给四个指数，创业板已在日线中枢下方时就是错的。
     pos_cn = {"上方": "中枢上方", "下方": "中枢下方", "内": "中枢内"}
