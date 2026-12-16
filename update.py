@@ -838,8 +838,49 @@ def verdict_of(j):
         return mk("日线", "bull", "持有 / 回踩加", "中枢上方，持有",
                   "价格在日线中枢上方，结构未坏", "持有；回踩中枢上沿可加", add, "日线中枢上方")
     if light == "red":
-        return mk("日线", "bear", "空仓等", "空仓等，不接",
-                  "下跌未减速，或已跌破月线中枢（大级别一票否决）", "空仓", None, "日线红")
+        reason = j.get("title") or "日线红"
+        mz = j.get("monthly_zs") or {}
+        monthly_break = (j.get("monthly_pos") == "下方")
+        daily_zd = (j.get("zs") or {}).get("zd")
+        low = _lower_zone(close, m30) if m30 else None
+
+        # 2026-12-17：红灯不给买入触发，但必须给“什么价位才需要改主意”。
+        # 只写“空仓”会让主面板表头的“触发·失效”落空（创业板 12-16 实例）。
+        watch_bits = []
+        if cur:
+            if close < cur["zd"]:
+                watch_bits.append("回 30min 下沿 %.2f 才看" % cur["zd"])
+            elif close <= cur["zg"]:
+                watch_bits.append("观察 30min 上沿 %.2f" % cur["zg"])
+            else:
+                watch_bits.append("跌破 30min 上沿 %.2f 才转弱" % cur["zg"])
+        if monthly_break and mz:
+            watch_bits.append("转强 月线 %.2f" % mz["zd"])
+        elif daily_zd:
+            watch_bits.append("转强 日线 %.2f" % daily_zd)
+        if cur and close > cur["zd"]:
+            if low:
+                watch_bits.append("破 30min %.2f 看 %.2f~%.2f" % (cur["zd"], low["zd"], low["zg"]))
+            else:
+                watch_bits.append("破 30min %.2f" % cur["zd"])
+        elif low:
+            watch_bits.append("下方 %.2f~%.2f" % (low["zd"], low["zg"]))
+        watch = "｜".join(watch_bits)
+
+        v = mk("日线", "bear", "空仓等", "空仓等，不接",
+               reason + ("；" + watch if watch else ""), "空仓", None, reason)
+        v["say"] = reason + "。"
+        v["watch"] = watch
+        if mz:
+            mpos = j.get("monthly_pos") or ""
+            pos_cn = {"上方": "价格在其上方", "下方": "价格在其下方",
+                      "内": "价格在中枢内"}.get(mpos, mpos)
+            v["note"] = ("月线中枢 %.2f~%.2f（%s）" % (mz["zd"], mz["zg"], pos_cn)
+                         + ("；月线破位是大级别一票否决。" if monthly_break
+                            else "；红灯来自日线，不是月线破位。"))
+        else:
+            v["note"] = "红灯来自日线。" if not monthly_break else "月线破位，大级别一票否决。"
+        return v
 
     # 2026-12-11：30min 三类买卖点优先。买点写死、中枢只作当日支撑/压力，
     # 不再每天按「收盘贴着哪条边」重算触发价——旧版一天一个说法，用户无法执行。
@@ -1053,7 +1094,13 @@ def light_of_levels(level, dz, pos, dd, mz, monthly_ok, monthly_pos="内"):
         if dd and dd["new_extreme"] and dd["area_shrink"]:
             # DIF 还在创新低时，单看绿柱面积缩小不足以叫"减速"，措辞降一档
             return "amber", "面积缩小但 DIF 仍走低（减速待确认）"
-        return "red", "下跌未减速，空仓等"
+        if dd and not dd["new_extreme"]:
+            # 2026-12-17：没有创新低 ≠ 下跌未减速。DIF 抬高（创业板 12-16 -155.7→-60.3）
+            # 只是“更高低点”，底背驰还没有比较对象；红灯原因应写“未确认”，别写“未减速”。
+            return "red", "日线中枢下方，未创新低，底背驰未确认"
+        if dd:
+            return "red", "下跌未减速，空仓等"
+        return "red", "日线中枢下方，底背驰未确认"
     if pos == "inside":
         return "amber", "中枢震荡，等方向"
     du = leg_state(level, "up")
@@ -1906,6 +1953,7 @@ document.querySelectorAll('.tab').forEach(function(b){
                       "say": vd.get("say"),
                       "achip": vd.get("achip"), "bchip": vd.get("bchip"),
                       "note": vd.get("note"), "buy": vd.get("buy"),
+                      "watch": vd.get("watch"),
                       "lvl": "%s 级别｜%s" % (vd.get("level") or "日线", pos)})
     if _vmod and items:
         verdict_html = _vmod.render_band(items, data_date, gen_at)
