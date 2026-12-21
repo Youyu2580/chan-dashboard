@@ -1426,6 +1426,14 @@ SOURCE_TABLE = """
 </table>
 """
 
+# 2026-12-22 精简：三条风控原文从「每个指数各贴一遍」改为页底共用一次；
+# 每个指数只保留当天真正触发的那一条（见 render 里的 risk_html）。
+RISK_RULES_HTML = (
+    '<div class="rule"><b>第16课</b>　入场后一旦出现盘整走势，坚决退出（盘整不参与，且盘整后有一半概率继续下跌）。</div>'
+    '<div class="rule"><b>第20课</b>　三类买卖点必须是<b>第一次</b>回试；三买后若走不出第二个同级别中枢（不成趋势），就在盘整高点出掉。</div>'
+    '<div class="rule"><b>第20课</b>　中枢延伸期间只做震荡，不做方向判断（价格在中枢内来回＝没有方向）。</div>'
+)
+
 
 def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     dz, fib, mz = j["zs"], j["fib"] or {}, j["monthly_zs"] or {}
@@ -1526,13 +1534,8 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                       "大级别转弱，空间下移到 0.786（%.2f）" % fib.get("r786", 0)))
     conds.append(("反弹站上 <b>%.2f</b>" % dz["zd"], "回到中枢内，下跌结构才算被破坏"))
 
-    rule_static = (
-        '<div class="rule"><b>第16课</b>　入场后一旦出现盘整走势，坚决退出（盘整不参与，且盘整后有一半概率继续下跌）。</div>'
-        '<div class="rule"><b>第20课</b>　三类买卖点必须是<b>第一次</b>回试；三买后若走不出第二个同级别中枢（不成趋势），就在盘整高点出掉。</div>'
-        '<div class="rule"><b>第20课</b>　中枢延伸期间只做震荡，不做方向判断（价格在中枢内来回＝没有方向）。</div>'
-    )
     trig = "".join('<div class="risk">【%s】%s</div>' % (a, b) for a, b in j["risk"])
-    risk_html = rule_static + '<div style="margin-top:10px;font-size:12.5px;color:#8a8a8e">当前触发</div>' + trig
+    risk_html = trig or '<div class="risk">当前无触发</div>'
 
     def bt_rows(dct, labels):
         out = ""
@@ -1686,7 +1689,10 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
 
     stab = j.get("stab")
     stab_html = ""
-    if stab:
+    # 2026-12-22 精简：中枢已结束且未报不稳定时，T-1..T-3 的三行全是 +0.00 / +0.00
+    # （页面自己写着「已结束时必为 0，属正常」）。这种块不渲染；只有中枢还在延伸
+    # （bars_since_end == 0）或确实漂移（unstable）时才展示。
+    if stab and ((stab.get("bars_since_end") or 0) == 0 or stab.get("unstable")):
         srows = "".join('<tr><td class="n">T-%d</td><td class="n">%s</td><td class="n">%s</td></tr>'
                         % (r["back"], r.get("start", ""),
                            "中枢起点变了" if r.get("new")
@@ -1704,11 +1710,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
                      '漂移超过 5 点，说明边界依赖尾部数据，触发价要打折看。</div></div></details>'
                      % (stab["zd"], stab["zg"], stab.get("end", ""), stab.get("bars_since_end", 0), srows))
 
-    return """%(fresh)s<div class="verdict %(light)s">
-  <div class="tag">结 构 说 明</div>
-  <div class="line">%(line)s</div>
-</div>
-<div class="card">
+    return """%(fresh)s<div class="card">
   <h2>结构状态</h2>
   <div class="kv"><span class="k">日线位置</span><span class="v">%(pos)s</span></div>
   <div class="kv"><span class="k">三买 / 三卖</span><span class="v">%(retest)s</span></div>
@@ -1719,7 +1721,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
 </div>
 %(ladder)s
 %(stab)s
-<details class="card"><summary>风控提示（原文规则，点开）</summary><div style="margin-top:10px">%(risk)s</div></details>
+<details class="card"><summary>风控提示 · 当前触发（原文规则见页底）</summary><div style="margin-top:10px">%(risk)s</div></details>
 <div class="card">
   <h2>关键位 <span class="pill p-grey">仅补参考点；0.618/0.786=日线最后一笔回撤</span></h2>
   <table><tr><th>压力</th><th class="n">点位</th></tr>%(res)s</table>
@@ -1730,25 +1732,9 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
   <h2>日线结构图 <span class="pill p-grey">蓝线=笔 橙框=中枢</span></h2>
   <img src="%(chart)s" loading="lazy" alt="结构图">
 </div>
-<details class="card"><summary>信号灯走查回测（点开，本站自检，不是择时指标）</summary>
-  <table style="margin-top:10px">
-    <tr><th>信号状态</th><th class="n">样本</th><th class="n">5日</th><th class="n">10日</th><th class="n">20日</th><th class="n">5日胜率</th><th class="n">20日回撤</th></tr>
-    %(bt)s
-  </table>
-  <table style="margin-top:10px">
-    <tr><th>信号切换日</th><th class="n">样本</th><th class="n">5日</th><th class="n">10日</th><th class="n">20日</th><th class="n">5日胜率</th><th class="n">20日回撤</th></tr>
-    %(btt)s
-  </table>
-  <div style="font-size:11.5px;color:#9a9aa0;margin-top:8px">样本期 %(btp)s，中位数收益；“信号切换日”指灯由别的颜色切到该颜色的那一天。</div>
-  <div style="font-size:12px;color:#b3720c;background:#fdf2e2;border-radius:9px;padding:9px 11px;margin-top:10px;line-height:1.55">
-    ⚠ 这张表是对本站自己的检验：<b>信号灯本身没有稳定的边际</b>（有的指数上红灯之后反而是涨的）。
-    所以请把它当“状态描述”，不要当择时指标；真正有信息量的是三卖/中枢下沿这些结构位，以及上面的风控规则。
-  </div>
-</details>
 <details class="card"><summary>最近 8 次收盘结论（点开）</summary>
   <table style="margin-top:10px"><tr><th>日期</th><th class="n">收盘</th><th>结论</th></tr>%(hist)s</table>
 </details>
-<details class="card"><summary>口径 vs 原文（点开核对）</summary><div style="margin-top:10px">%(src)s</div></details>
 """ % {
         "light": j["light"], "title": j["title"], "line": j["line"],
         "act": act["k"], "why": act["why"],
@@ -1760,7 +1746,7 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
         "sup": "".join('<tr><td>%s</td><td class="n">%.2f</td></tr>' % (a, b) for a, b in rows_sup),
         "fibnote": fib_note,
         "conds": "".join("<tr><td>%s</td><td>%s</td></tr>" % c for c in conds),
-        "chart": chart, "bt": btr, "btt": btt, "btp": bt_period, "hist": hist_tbl, "src": SOURCE_TABLE,
+        "chart": chart, "hist": hist_tbl,
     }
 
 
@@ -1914,11 +1900,11 @@ __VERDICT__
 <div class="tabs">__TABS__</div>
 __ALERT__
 __PANELS__
+__SHARED__
 <div class="foot">
   数据：日线/30 分钟来自新浪财经（备用腾讯），月线由日线合成；MACD(12,26,9)。<br>
   笔与中枢按"包含处理 → 分型 → 笔 → 笔中枢"机械划分，<b>线段未自动识别、用笔代替次级别走势类型</b>，
-  所以"中枢""背驰"都是原文口径的近似，页面内已标注差异。<br>
-  回测为每日走查（只用当日及以前数据算信号），以收盘计，未计交易成本；样本期见各页。不构成投资建议。
+  所以"中枢""背驰"都是原文口径的近似，逐条差异见下方「口径 vs 原文」。不构成投资建议。
 </div>
 <script>
 document.querySelectorAll('.tab').forEach(function(b){
@@ -1968,10 +1954,20 @@ document.querySelectorAll('.tab').forEach(function(b){
         verdict_html = ('<div class="vband"><h3>今天只看这一行</h3>%s</div>' % "".join(vrows)) if vrows else ""
         css_extra = ""
 
+    # 2026-12-22 精简：原来每个指数面板各贴一份「口径 vs 原文」和三条风控原文
+    # （三份逐字相同），改为全页共用一次；指数面板里只留各自的「当前触发」。
+    shared_html = (
+        '<details class="card"><summary>风控规则（原文，三指数共用）</summary>'
+        '<div style="margin-top:10px">' + RISK_RULES_HTML + '</div></details>'
+        '<details class="card"><summary>口径 vs 原文（点开核对，三指数共用）</summary>'
+        '<div style="margin-top:10px">' + SOURCE_TABLE + '</div></details>'
+    )
+
     html = (html.replace("__CSS__", CSS + css_extra).replace("__GEN__", gen_at)
             .replace("__VERDICT__", verdict_html)
             .replace("__TABS__", "".join(tabs)).replace("__ALERT__", alert_html)
-            .replace("__PANELS__", "".join(panels)))
+            .replace("__PANELS__", "".join(panels))
+            .replace("__SHARED__", shared_html))
     with open(os.path.join(SITE, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
     with open(pub, "w", encoding="utf-8") as f:
