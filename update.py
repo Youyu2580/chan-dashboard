@@ -1426,6 +1426,10 @@ SOURCE_TABLE = """
 </table>
 """
 
+# 2026-12-22 第二轮：SOURCE_TABLE 只留仓库/README 留档，不再渲染到线上页面
+# （用户：911 字的原文对照看不懂，也不用于每日判断）。口径差异在 README 的
+# 「与原著的差距」里仍可查。
+
 # 2026-12-22 精简：三条风控原文从「每个指数各贴一遍」改为页底共用一次；
 # 每个指数只保留当天真正触发的那一条（见 render 里的 risk_html）。
 RISK_RULES_HTML = (
@@ -1904,7 +1908,7 @@ __SHARED__
 <div class="foot">
   数据：日线/30 分钟来自新浪财经（备用腾讯），月线由日线合成；MACD(12,26,9)。<br>
   笔与中枢按"包含处理 → 分型 → 笔 → 笔中枢"机械划分，<b>线段未自动识别、用笔代替次级别走势类型</b>，
-  所以"中枢""背驰"都是原文口径的近似，逐条差异见下方「口径 vs 原文」。不构成投资建议。
+  所以"中枢""背驰"都是原文口径的近似，不是原著的严格实现。不构成投资建议。
 </div>
 <script>
 document.querySelectorAll('.tab').forEach(function(b){
@@ -1954,13 +1958,11 @@ document.querySelectorAll('.tab').forEach(function(b){
         verdict_html = ('<div class="vband"><h3>今天只看这一行</h3>%s</div>' % "".join(vrows)) if vrows else ""
         css_extra = ""
 
-    # 2026-12-22 精简：原来每个指数面板各贴一份「口径 vs 原文」和三条风控原文
-    # （三份逐字相同），改为全页共用一次；指数面板里只留各自的「当前触发」。
+    # 2026-12-22 精简：三条风控原文从每指数各贴一份改为页底共用一次；
+    # 「口径 vs 原文」911 字只留仓库 README 留档，不再渲染到线上页面（第二轮）。
     shared_html = (
         '<details class="card"><summary>风控规则（原文，三指数共用）</summary>'
         '<div style="margin-top:10px">' + RISK_RULES_HTML + '</div></details>'
-        '<details class="card"><summary>口径 vs 原文（点开核对，三指数共用）</summary>'
-        '<div style="margin-top:10px">' + SOURCE_TABLE + '</div></details>'
     )
 
     html = (html.replace("__CSS__", CSS + css_extra).replace("__GEN__", gen_at)
