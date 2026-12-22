@@ -1,10 +1,10 @@
 {
  "sh000001": {
   "zs_cur": {
-   "zd": 3642.83,
-   "zg": 3674.49,
-   "start": "2026-11-30",
-   "end": "2026-12-16"
+   "zd": 3606.47,
+   "zg": 3627.82,
+   "start": "2026-12-16",
+   "end": "2026-12-22"
   },
   "b1": {
    "price": 3455.04,
@@ -16,12 +16,12 @@
   },
   "b3": {
    "status": "waiting_break",
-   "zg": 3674.49,
-   "zd": 3642.83,
+   "zg": 3627.82,
+   "zd": 3606.47,
    "price": null,
    "date": null
   },
-  "close": 3624.26
+  "close": 3603.06
  },
  "sz399006": {
   "zs_cur": {
@@ -39,13 +39,13 @@
    "date": "2026-12-08"
   },
   "b3": {
-   "status": "waiting_retest",
+   "status": "waiting_break",
    "zg": 2361.26,
    "zd": 2289.77,
    "price": null,
    "date": null
   },
-  "close": 2365.32
+  "close": 2284.84
  },
  "sh000688": {
   "zs_cur": {
@@ -69,6 +69,6 @@
    "price": null,
    "date": null
   },
-  "close": 1329.97
+  "close": 1280.35
  }
 }
