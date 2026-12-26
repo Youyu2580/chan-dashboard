@@ -494,9 +494,39 @@ def legs(level, direction):
     segs = [{"s": b["s"]["oi"], "e": b["e"]["oi"], "sp": b["s"]["price"],
              "ext": b["e"]["price"], "ongoing": False}
             for b in bis if b["dir"] == direction]
-    if bis and bis[-1]["dir"] != direction:
-        start = bis[-1]["e"]["oi"]
-        idxs = list(range(start + 1, len(bars)))
+    if not bis:
+        return segs
+
+    # 2026-11-27：末端笔试穿校验。
+    # 最后一笔之后若又创新低/新高，说明这个"已成立"的笔端已被后续走势否定：
+    # 笔端延到极值那根并标 ongoing。否则会出现"笔已走完（≈一买）"连着几天
+    # 挂在不断创新低的走势上（11-24~26 上证 / 创业板实测）。
+    #
+    # 2026-12-27：必须先把最后一笔延伸完，再用它的新端点生成反向“合成段”。
+    # 旧版按方向各自延伸：legs("down") 知道末笔已延到 2704 的新低，legs("up")
+    # 却仍旧从 2700 的 3809.53 起算，能凭空造出一段向上的“新 extreme”，
+    # 回放 2025-10-13 上证会误报「上方力度双缩，减仓」。
+    last_bi = bis[-1]
+    last_oi = last_bi["e"]["oi"]
+    last_px = last_bi["e"]["price"]
+    ext_oi, ext_px = last_oi, last_px
+    idxs = list(range(last_oi + 1, len(bars)))
+    if idxs:
+        if last_bi["dir"] == "down":
+            k = min(idxs, key=lambda i: bars[i]["l"])
+            if bars[k]["l"] < last_px:
+                ext_oi, ext_px = k, bars[k]["l"]
+        else:
+            k = max(idxs, key=lambda i: bars[i]["h"])
+            if bars[k]["h"] > last_px:
+                ext_oi, ext_px = k, bars[k]["h"]
+
+    if last_bi["dir"] == direction:
+        if ext_oi != last_oi:
+            last = segs[-1]
+            last["ext"], last["e"], last["ongoing"] = ext_px, ext_oi, True
+    else:
+        idxs = list(range(ext_oi + 1, len(bars)))
         if idxs:
             if direction == "down":
                 k = min(idxs, key=lambda i: bars[i]["l"])
@@ -504,24 +534,8 @@ def legs(level, direction):
             else:
                 k = max(idxs, key=lambda i: bars[i]["h"])
                 ext = bars[k]["h"]
-            segs.append({"s": start, "e": k, "sp": bis[-1]["e"]["price"],
+            segs.append({"s": ext_oi, "e": k, "sp": ext_px,
                          "ext": ext, "ongoing": True, "syn": True})
-    # 2026-11-27：末端笔试穿校验。
-    # 最后一笔之后若又创新低/新高，说明这个"已成立"的笔端已被后续走势否定：
-    # 笔端延到极值那根并标 ongoing。否则会出现"笔已走完（≈一买）"连着几天
-    # 挂在不断创新低的走势上（11-24~26 上证 / 创业板实测）。
-    if segs and bis and bis[-1]["dir"] == direction:
-        last = segs[-1]
-        idxs = list(range(last["e"] + 1, len(bars)))
-        if idxs:
-            if direction == "down":
-                k = min(idxs, key=lambda i: bars[i]["l"])
-                if bars[k]["l"] < last["ext"]:
-                    last["ext"], last["e"], last["ongoing"] = bars[k]["l"], k, True
-            else:
-                k = max(idxs, key=lambda i: bars[i]["h"])
-                if bars[k]["h"] > last["ext"]:
-                    last["ext"], last["e"], last["ongoing"] = bars[k]["h"], k, True
     return segs
 
 
@@ -680,12 +694,36 @@ def judge(level, m30, monthly, m5=None, bp_old=None, want=None):
 # 一买/二买一旦成立就写死，只有收盘跌破才失效；中枢每天只作当日支撑/压力。
 def _bp_load():
     p = os.path.join(SITE, "buy_points.json")
-    if os.path.exists(p):
-        try:
-            return json.load(open(p, encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    if not os.path.exists(p):
+        print("buy_points.json 缺失，本轮不发布（不能把买点状态当空重算）", file=sys.stderr)
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        print("buy_points.json 读不了：%s: %s；本轮不发布" % (type(e).__name__, e), file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        print("buy_points.json 结构不对（不是 dict），本轮不发布", file=sys.stderr)
+        return None
+    return data
+
+
+def _write_json_atomic(path, obj):
+    """先写同目录临时文件再 os.replace，避免写到一半留下坏 JSON。"""
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def buy_state(m30, m5, close):
@@ -1893,14 +1931,26 @@ def main():
 
     hpath = os.path.join(SITE, "history.json")
     bp_all = _bp_load()
-    hist_all = {}
-    if os.path.exists(hpath):
-        try:
-            hist_all = json.load(open(hpath, encoding="utf-8"))
-        except Exception:
-            hist_all = {}
+    if bp_all is None:
+        return
+    if not os.path.exists(hpath):
+        print("history.json 缺失，本轮不发布（不能把历史当空重写）", file=sys.stderr)
+        return
+    try:
+        with open(hpath, encoding="utf-8") as f:
+            hist_all = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        print("history.json 读不了：%s: %s；本轮不发布" % (type(e).__name__, e), file=sys.stderr)
+        return
     if isinstance(hist_all, list):   # 旧版单指数格式迁移
         hist_all = {"sh000001": hist_all}
+    if not isinstance(hist_all, dict):
+        print("history.json 结构不对（不是 dict），本轮不发布", file=sys.stderr)
+        return
+    for sym, _name in INDICES:
+        if sym in hist_all and not isinstance(hist_all[sym], list):
+            print("history.json 的 %s 不是 list，本轮不发布" % sym, file=sys.stderr)
+            return
 
     tabs, panels, brief = [], [], {}
     alerts = []
@@ -2004,10 +2054,15 @@ def main():
         print("方向不自洽（%s），本轮不发布，保留上一版。"
               % "；".join("%s：%s" % (n, w) for n, w in bad), file=sys.stderr)
         return
-    json.dump(hist_all, open(hpath, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    json.dump(brief, open(os.path.join(SITE, "data.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    json.dump(bp_all, open(os.path.join(SITE, "buy_points.json"), "w", encoding="utf-8"),
-              ensure_ascii=False, indent=1)
+    data_path = os.path.join(SITE, "data.json")
+    bp_path = os.path.join(SITE, "buy_points.json")
+    _write_json_atomic(hpath, hist_all)
+    _write_json_atomic(data_path, brief)
+    _write_json_atomic(bp_path, bp_all)
+    # 写完立刻回读一遍：三份状态 JSON 必须都可解析，坏了就不写 .published。
+    for _p in (hpath, data_path, bp_path):
+        with open(_p, encoding="utf-8") as f:
+            json.load(f)
 
     html = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes,viewport-fit=cover">
