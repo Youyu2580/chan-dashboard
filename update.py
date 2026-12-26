@@ -781,6 +781,33 @@ def _lower_zone(close, zs_list):
     return None
 
 
+def _zone_containing(close, zs_list):
+    """现价正落在其中的最近 30min 中枢（按时间倒序）。
+
+    2026-12-27：跌破当前中枢后，价格可能已经跌进更早的 30min 中枢。
+    这时 zg 不再 < close，旧 _lower_zone 找不到它；不能再把刚跌破的
+    当前中枢下沿当“下方承接”（3606.47 会变成“看 3606.47”的同价废话）。
+    """
+    for z in reversed(zs_list):
+        if z["zd"] <= close <= z["zg"]:
+            return z
+    return None
+
+
+def _below_level(j, below):
+    """现价下方最近的结构位：30min 买卖点低点 / 日线中枢下沿。没有则 None。"""
+    cands = []
+    bp = j.get("buy_points") or {}
+    for k in ("b1", "b2"):
+        p = (bp.get(k) or {}).get("price")
+        if p and p < below:
+            cands.append(float(p))
+    dz = (j.get("zs") or {}).get("zd")
+    if dz and dz < below:
+        cands.append(float(dz))
+    return round(max(cands), 2) if cands else None
+
+
 def verdict_of(j):
     """把结构素材压成一句决策：级别 + 结论 + 触发价 + 失效价 + 仓位。
 
@@ -899,18 +926,43 @@ def verdict_of(j):
                else round(zd * 0.997, 2))
         zs_txt = "当日 30min 中枢 %.2f~%.2f" % (zd, zg)
         if close < zd:
-            low = _lower_zone(close, j.get("m30_zs") or [])
-            sup = round(low["zg"], 2) if low else round(zd, 2)
-            inv2 = round(low["zd"], 2) if low else round(zd * 0.99, 2)
+            zs_all = j.get("m30_zs") or []
+            low = _lower_zone(close, zs_all)
+            held = None if low else _zone_containing(close, zs_all)
+            inv2 = _below_level(j, round(held["zd"], 2)) if held else None
+            if low:
+                sup = round(low["zg"], 2)
+                inv2 = round(low["zd"], 2)
+                sup_txt = "下方承接 %.2f / 失效 %.2f" % (sup, inv2)
+                btail = "先看下方 %.2f" % sup
+            elif held and inv2:
+                # 2026-12-27：已经跌进更早的中枢内部，下一道看该中枢下沿。
+                # 旧版在这里把 low=None 兜底成 zd，造成「跌破 3606.47，看 3606.47」。
+                sup = round(held["zd"], 2)
+                sup_txt = "已进入下方 30min 中枢 %.2f~%.2f，下沿 %.2f / 失效 %.2f" % (
+                    held["zd"], held["zg"], sup, inv2)
+                btail = "已进入下方 %.2f~%.2f，看下沿 %.2f" % (held["zd"], held["zg"], sup)
+            else:
+                # 下方真的没有 30min 中枢了：不猜底，也不拿刚跌破的下沿冒充支撑。
+                act = "跌破 %.2f，下方无 30min 中枢承接" % zd
+                ttl = "跌破当日中枢 %.2f，下方无 30min 中枢" % zd
+                size = "空仓等底分型；站回 %.2f 再谈" % zd
+                call = "；".join([fixed_s, zs_txt + " 已跌破；下方已无 30min 中枢承接，不猜底"])
+                v = mk("30min", "idle", act, ttl, call, size, None,
+                       "跌破当日中枢下沿", inv=None, addz=None)
+                v["say"] = "跌破当日中枢下沿 %.2f；下方已无 30min 中枢承接，等底分型，不接飞刀。" % zd
+                v["watch"] = "下方无 30min 中枢承接｜站回 %.2f 才看" % zd
+                v["note"] = fixed_s + "；跌破中枢下沿后下方已无 30min 中枢，不猜底。"
+                return v
             act = "跌破 %.2f，等回踩 %.2f 不破" % (zd, sup)
             ttl = "跌破当日中枢 %.2f，看 %.2f" % (zd, sup)
             size = "空仓等回踩 %.2f 不破再谈；收盘破 %.2f 走坏" % (sup, inv2)
-            call = "；".join([fixed_s, zs_txt + " 已跌破（下方承接 %.2f / 失效 %.2f）" % (sup, inv2)])
+            call = "；".join([fixed_s, zs_txt + " 已跌破（%s）" % sup_txt])
             v = mk("30min", "idle", act, ttl, call, size, round(sup, 2),
                    "跌破当日中枢下沿", inv=inv2, addz=round(sup, 2))
             v["say"] = "跌破当日中枢下沿 %.2f，等回踩承接 %.2f 不破再谈。" % (zd, sup)
             v["achip"] = "A(30min) 回踩承接：%.2f 不破再谈，收盘破 %.2f 走坏" % (sup, inv2)
-            v["bchip"] = "B 当日中枢 %.2f~%.2f 已跌破：先看下方 %.2f" % (zd, zg, sup)
+            v["bchip"] = "B 当日中枢 %.2f~%.2f 已跌破：%s" % (zd, zg, btail)
             v["note"] = fixed_s + "；跌破中枢下沿，原中枢内盘整结构走坏。"
             return v
         if close <= zg:
