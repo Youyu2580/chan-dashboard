@@ -6,9 +6,11 @@
 """
 import json
 import os
+import re
 import sys
 import time
 import traceback
+from html import escape as html_escape
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,10 +41,13 @@ INDICES = [
 ]
 
 # 2026-12-17：网页展示行序固定为 上证 → 创业板 → 科创50 → 沪深300；
-# 相对强弱仍按数据算（rank 在重排之前先算好），不硬改强弱顺序。
+# 强弱排序（2026-12-27 起 = 5日涨跌由强到弱）在重排之前先算好。
 DISPLAY_ORDER = ["sh000001", "sz399006", "sh000688", "sh000300"]
 
 FIB_RATIOS = (0.382, 0.5, 0.618, 0.809)
+FIB_WINDOWS = (160, 320)   # 近 20 日；不够再放宽到近 40 日
+FIB_MIN_BARS = 8           # 至少跨 8 根 30min K（约 1 个交易日）
+FIB_MIN_PCT = 1.0          # 摆幅至少 1%
 
 
 def fetch(url, tries=3):
@@ -155,7 +160,7 @@ def daily_phase(df):
     }
 
 
-def m30_info(df):
+def m30_info(df, bars=None):
     m, fx, bis, closed, zs, dif, dea, hist = chan(df)
     last_open = bis[-1] if bis and bis[-1].get("_open") else None
     open_dir = None
@@ -167,41 +172,35 @@ def m30_info(df):
             open_dir = "down"
     dns = [b for b in closed if b["dir"] == "down"]
     last_dn = dns[-1] if dns else None
-    prev_dn = dns[-2] if len(dns) >= 2 else None
 
-    def bi_area(b):
-        if not b:
-            return None, None, 0, 0
-        a = idx_of(df, b["s"]["date"])
-        z = idx_of(df, b["e"]["date"])
-        if a is None or z is None:
-            return None, None, 0, 0
-        seg = hist[a:z + 1]
-        vals = [float(x) for x in seg if x < 0]
-        # 2026-12-16：与主引擎同口径——DIF 取段内最小值，不是笔端点的值；
-        # 面积按段长归一，且同号柱 <3 根不参与比较（避免 0 面积/1 根绿柱被读成背驰）。
-        return sum(vals), float(min(dif[a:z + 1])), len(vals), z - a + 1
+    # 2026-12-27：动能必须用主引擎的 legs()（末端笔延伸到新低、可合成未闭合段），
+    # 不能只拿最后一个已闭合下笔。创业板 12-25 当前下笔 2259.64→2189.33 已创新低，
+    # 旧版却拿 2383.01→2222.10 比较，把动能减弱写成了动能增强。
+    if bars is None:
+        bars = [{"date": r["date"], "o": r["open"], "c": r["close"],
+                 "h": r["high"], "l": r["low"], "v": r["volume"]}
+                for _, r in df.iterrows()]
+    lv = U.analyze(bars, "", mode="range")
+    ls = U.leg_state(lv, "down") if lv.get("bis") else None
+    segs = U.legs(lv, "down") if lv.get("bis") else []
+    mom_bi, mom_prev_bi = "", ""
+    if len(segs) >= 2:
+        a, b = segs[-2], segs[-1]
+        mom_prev_bi = f'{a["sp"]:.2f}→{a["ext"]:.2f}'
+        mom_bi = f'{b["sp"]:.2f}→{b["ext"]:.2f}'
 
-    area, dif_end, acnt, alen = bi_area(last_dn)
-    parea, pdif, pcnt, plen = bi_area(prev_dn)
-    new_extreme = bool(last_dn and prev_dn
-                       and last_dn["e"]["price"] < prev_dn["e"]["price"])
-    area_valid = acnt >= 3 and pcnt >= 3
-
-    if area is None or parea is None:
-        momentum = "未知"
-    elif not new_extreme or not area_valid:
-        momentum = "无底背驰"
+    if not ls or not ls.get("new_extreme"):
+        momentum = "无底背驰" if ls else "未知"
+    elif not ls["area_valid"]:
+        # 同号柱 <3 根时面积不可比。旧版把它和“比过了但没有背驰”一起写成
+        # “无底背驰”，把样本不足说成了否定结论。
+        momentum = "样本不足"
+    elif ls["area_shrink"] and ls["dif_shrink"]:
+        momentum = "动能减弱"
+    elif (not ls["area_shrink"]) and (not ls["dif_shrink"]):
+        momentum = "动能增强"
     else:
-        area_shrink = (alen > 0 and plen > 0
-                       and abs(area) / alen < abs(parea) / plen * 0.85)
-        dif_shrink = dif_end is not None and pdif is not None and dif_end > pdif
-        if area_shrink and dif_shrink:
-            momentum = "动能减弱"
-        elif (not area_shrink) and (not dif_shrink):
-            momentum = "动能增强"
-        else:
-            momentum = "动能混合"
+        momentum = "动能混合"
 
     return {
         "zs": zs[-1] if zs else None,
@@ -210,31 +209,48 @@ def m30_info(df):
         "open_dir": open_dir,
         "price": float(df["close"].iloc[-1]),
         "last_dn": last_dn,
-        "area": area,
-        "dif_end": dif_end,
+        "mom_bi": mom_bi,
+        "mom_prev_bi": mom_prev_bi,
+        "area": ls["area_last"] if ls else None,
+        "area_prev": ls["area_prev"] if ls else None,
+        "area_n": ls["area_last_n"] if ls else 0,
+        "area_prev_n": ls["area_prev_n"] if ls else 0,
+        "area_valid": bool(ls["area_valid"]) if ls else False,
+        "new_extreme": bool(ls["new_extreme"]) if ls else False,
+        "mom_ongoing": bool(ls["ongoing"]) if ls else False,
+        "dif_end": ls["dif_last"] if ls else None,
+        "dif_prev": ls["dif_prev"] if ls else None,
         "momentum": momentum,
     }
 
 
 def swing_fib(df):
-    w = df.tail(160).reset_index(drop=True)
-    imin = int(w["low"].idxmin())
-    after = w.loc[imin:]
-    imax = int(after["high"].idxmax())
-    lo = float(w.loc[imin, "low"])
-    hi = float(w.loc[imax, "high"])
-    if hi <= lo * 1.005:  # 摆动太小，放宽窗口
-        w = df.tail(320).reset_index(drop=True)
+    """最近一段有效的 30min 低→高摆动；没有合格摆动则返回 None。
+
+    2026-12-27：旧版只看 160 根的 argmin→argmax，摆幅 >0.5% 就停；
+    创业板 12-25 抓到同一根 K 线的低/高（2189.33→2203.46），科创50 只隔 2 根。
+    现在要求至少 8 根 K、摆幅 ≥1%，不够再放宽到 320 根；仍不合格就不硬造 fib 位。
+    """
+    for n in FIB_WINDOWS:
+        w = df.tail(n).reset_index(drop=True)
         imin = int(w["low"].idxmin())
         after = w.loc[imin:]
         imax = int(after["high"].idxmax())
         lo = float(w.loc[imin, "low"])
         hi = float(w.loc[imax, "high"])
-    return {
-        "low": lo,
-        "high": hi,
-        "levels": {r: round(hi - (hi - lo) * r, 2) for r in FIB_RATIOS},
-    }
+        bars = imax - imin + 1
+        if lo <= 0 or bars < FIB_MIN_BARS or (hi / lo - 1) * 100 < FIB_MIN_PCT:
+            continue
+        return {
+            "low": lo,
+            "high": hi,
+            "bars": bars,
+            "window": n,
+            "start": str(w.loc[imin, "date"])[:16],
+            "end": str(w.loc[imax, "date"])[:16],
+            "levels": {r: round(hi - (hi - lo) * r, 2) for r in FIB_RATIOS},
+        }
+    return None
 
 
 def bars_df(bars):
@@ -250,6 +266,13 @@ def compute(sym, name):
     b30 = U.get_30m(sym)
     if len(dbars) < 200 or len(b30) < 200:
         raise RuntimeError("data too short %s daily=%d m30=%d" % (sym, len(dbars), len(b30)))
+    # 2026-12-27：原来只比较各指数日线日期，30min 数据落后或最后一根没走完也照发。
+    # 这里要求 30min 最后日期=日线日期，且最后一根是 15:00 收盘 K。
+    m30_last = str(b30[-1]["date"])
+    if m30_last[:10] != str(dbars[-1]["date"])[:10]:
+        raise RuntimeError("30min date %s != daily %s (%s)" % (m30_last[:10], str(dbars[-1]["date"])[:10], sym))
+    if m30_last[11:16] != "15:00":
+        raise RuntimeError("30min not closed at 15:00: %s (%s)" % (m30_last, sym))
     df = bars_df(dbars)
     df30 = bars_df(b30)
     last = df.iloc[-1]
@@ -259,7 +282,7 @@ def compute(sym, name):
     volr = float(df["volume"].iloc[-1] / df["volume"].iloc[-6:-1].mean()) if len(df) > 6 else 1.0
 
     dp = daily_phase(df)
-    mi = m30_info(df30)
+    mi = m30_info(df30, b30)
     fib = swing_fib(df30)
     price = float(c[-1])
     # 2026-12-16：首屏结论需要日线中枢位置，别再写死“日线中枢内”。
@@ -307,7 +330,8 @@ def compute(sym, name):
     down = None
     if dlow:
         down = {"zd": round(float(dlow["zd"]), 2), "zg": round(float(dlow["zg"]), 2),
-                "start": str(dlow["start"])[:10], "end": str(dlow["end"])[:10]}
+                "start": str(dlow["start"])[:10], "end": str(dlow["end"])[:10],
+                "in": bool(float(dlow["zd"]) <= price <= float(dlow["zg"]))}
         i0 = zsv.index(dlow)
         prevs = [x for x in reversed(zsv[:i0]) if float(x["zg"]) < float(dlow["zd"])]
         if prevs:
@@ -319,7 +343,8 @@ def compute(sym, name):
     # 且「跌破 3583」与「跌破 3578」是两个完全不同的位置。
     last_low = float(df30["low"].tail(40).min())
     last_high = float(df30["high"].tail(8).max())
-    f382, f5, f618 = fib["levels"][0.382], fib["levels"][0.5], fib["levels"][0.618]
+    fib_levels = fib["levels"] if fib else {}
+    f382 = fib_levels.get(0.382)
 
     # 关键位与动作
     current_bi = ""
@@ -329,11 +354,16 @@ def compute(sym, name):
     elif mi["last_dn"]:
         current_bi = f'{mi["last_dn"]["dir"]} {mi["last_dn"]["s"]["price"]:.2f}→{mi["last_dn"]["e"]["price"]:.2f}'
 
-    fib_items = sorted(fib["levels"].items())  # ratio ascending -> price descending
+    fib_items = sorted(fib_levels.items())  # ratio ascending -> price descending
 
     def next_below(x):
         # 2026-12-08：旧版只有一个位时返回重复值，页面出现「3924/3924」「2232/2232」。
-        vals = sorted({round(v, 2) for _, v in fib_items if v < x}, reverse=True)
+        vals = {round(v, 2) for _, v in fib_items if v < x}
+        # 2026-12-27：原来的四个 fib 位只到 0.809，跌破后常写“看 —”；
+        # 摆动低点（1.0 位）本身就是最后一条 fib 支撑，放进 next_below 的候选。
+        if fib and fib["low"] < x:
+            vals.add(round(fib["low"], 2))
+        vals = sorted(vals, reverse=True)
         if len(vals) >= 2:
             return vals[0], vals[1]
         if len(vals) == 1:
@@ -343,7 +373,9 @@ def compute(sym, name):
     def fib_txt(n1, n2):
         if n1 is None:
             return "—"
-        return f"{n1:.0f}/{n2:.0f}" if n2 is not None else f"{n1:.0f}"
+        return f"{n1:.2f}/{n2:.2f}" if n2 is not None else f"{n1:.2f}"
+
+    repair_txt = f"；站上 {f382:.2f} 才算修复" if f382 is not None else ""
 
     if pos == "下沿下方":
         key = last_low
@@ -354,9 +386,9 @@ def compute(sym, name):
             in_zone = down["zd"] <= price <= down["zg"]
             low_in = down["zd"] <= last_low <= down["zg"]
             if in_zone:
-                action = (f"{zd:.2f} 下方不追；现价已在下方中枢 {down['zd']:.2f}~{down['zg']:.2f} 内，"
+                action = (f"{zd:.2f} 下方不追；现价已回更早中枢 {down['zd']:.2f}~{down['zg']:.2f} 内，"
                           f"跌破 {last_low:.2f} 看下沿 {down['zd']:.2f}")
-                key_label = f"下方中枢 {down['zd']:.0f}~{down['zg']:.0f}（现价在内）"
+                key_label = f"下中枢 {down['zd']:.0f}~{down['zg']:.0f}（现价在内）"
             elif low_in:
                 action = (f"{zd:.2f} 下方不追；本波低点 {last_low:.2f} 已探进下方中枢 "
                           f"{down['zd']:.2f}~{down['zg']:.2f}，跌破 {last_low:.2f} 看下沿 {down['zd']:.2f}")
@@ -376,10 +408,10 @@ def compute(sym, name):
         n1, n2 = next_below(zg)
         if down:
             action = (f"{zg:.2f} 上方算强；跌破 {zg:.2f} 进下方中枢 "
-                      f"{down['zd']:.2f}~{down['zg']:.2f}；站上 {f382:.1f} 才算修复")
+                      f"{down['zd']:.2f}~{down['zg']:.2f}{repair_txt}")
             key_label = f"中枢上沿，跌破进 {down['zd']:.0f}~{down['zg']:.0f}"
         else:
-            action = f"{zg:.2f} 上方算强；跌破 {zg:.2f} 看 {fib_txt(n1, n2)}；站上 {f382:.1f} 才算修复"
+            action = f"{zg:.2f} 上方算强；跌破 {zg:.2f} 看 {fib_txt(n1, n2)}{repair_txt}"
             key_label = f"中枢上沿，跌破看 {fib_txt(n1, n2)}"
     else:
         if abs(last_low - zd) / zd < 0.01:
@@ -419,29 +451,43 @@ def compute(sym, name):
         "down": down,
         "last_bi": (f'{mi["last_dn"]["s"]["price"]:.2f}→{mi["last_dn"]["e"]["price"]:.2f}'
                     if mi["last_dn"] else ""),
+        "mom_bi": mi["mom_bi"],
+        "mom_prev_bi": mi["mom_prev_bi"],
+        "mom_ongoing": mi["mom_ongoing"],
         "current_bi": current_bi,
         "area": round(mi["area"], 1) if mi["area"] is not None else None,
+        "area_prev": mi["area_prev"],
+        "area_n": mi["area_n"],
+        "area_prev_n": mi["area_prev_n"],
+        "area_valid": mi["area_valid"],
+        "new_extreme": mi["new_extreme"],
         "dif": round(mi["dif_end"], 3) if mi["dif_end"] is not None else None,
+        "dif_prev": mi["dif_prev"],
         "momentum": mi["momentum"],
-        "swing_low": round(fib["low"], 2),
-        "swing_high": round(fib["high"], 2),
-        "fib": {f"{k:.3f}": v for k, v in fib["levels"].items()},
+        "swing_low": round(fib["low"], 2) if fib else None,
+        "swing_high": round(fib["high"], 2) if fib else None,
+        "swing_bars": fib["bars"] if fib else 0,
+        "swing_start": fib["start"] if fib else "",
+        "swing_end": fib["end"] if fib else "",
+        "fib": {f"{k:.3f}": v for k, v in fib["levels"].items()} if fib else {},
         "last_low": round(last_low, 2),
         "last_high": round(last_high, 2),
         "action": action,
         "key": round(key, 2),
         "key_label": key_label,
         "data_date": str(last["date"]),
+        "m30_last": m30_last[:16],
     }
 
 
 def rank(indices):
-    def key(it):
-        phase = 0 if it["phase"] == "高低点抬高" else 1 if it["phase"] == "高低点背离" else 2
-        pos = 0 if it["zs_pos"] == "上沿上方" else 1 if it["zs_pos"] == "中枢内" else 2
-        momentum = 0 if it["momentum"] == "动能减弱" else 1 if it["momentum"] == "无底背驰" else 2
-        return (phase, pos, momentum)
-    return sorted(indices, key=key)
+    """强弱=五日涨跌由强到弱。
+
+    2026-12-27：旧版按 (道氏相位, 30min 位置, 动能) 的字典序排“相对强弱”，
+    结果 12-25 把 5 日 -8.13%、离 MA20 -7.88% 的科创50 称最强，把 5 日 -1.71%
+    的上证称最弱——与 5 日涨跌/MA20 距离完全倒序。结构相位不能冒充相对强弱。
+    """
+    return sorted(indices, key=lambda it: it["chg5"], reverse=True)
 
 
 def build(data):
@@ -455,6 +501,7 @@ def build(data):
     rk = rank(data["indices"])
     names = [x["name"] for x in rk]
     data["rank"] = names
+    rank_txt = " > ".join(f"{x['name']} {x['chg5']:+.2f}%" for x in rk)
     # 2026-12-17：展示顺序固定；先用原始输入算 rank，再重排，避免平手时强弱顺序跟着变。
     order = {code: i for i, code in enumerate(DISPLAY_ORDER)}
     data["indices"].sort(key=lambda it: order.get(it["code"], 99))
@@ -474,7 +521,7 @@ def build(data):
     defend = "防守、不追" if len(below60) == len(data["indices"]) else "按支撑/压力执行"
     data["conclusion"] = (
         f"级别分开看。{dline}；{mline}。"
-        f"相对强弱：{names[0]} 最强、{names[-1]} 最弱。"
+        f"5日涨跌（强→弱）：{rank_txt}。"
         f"{defend}，下一交易日只盯四个数（30min 口径）。"
     )
     data["key_levels"] = [{
@@ -581,26 +628,42 @@ def render(data):
 
     rows = ""
     for it in data["indices"]:
-        fib = " / ".join(f'{k}={v:.1f}' for k, v in it["fib"].items())
+        fib = " / ".join(f'{k}={v:.2f}' for k, v in it["fib"].items()) if it["fib"] else "—"
         d = it.get("down") or {}
-        down_txt = ("<br>下中枢 %.2f-%.2f" % (d["zd"], d["zg"])) if d else "<br>下中枢 —"
+        down_txt = ("<br>下中枢 %.2f-%.2f%s" %
+                    (d["zd"], d["zg"], "（现价在内）" if d.get("in") else "")) if d else "<br>下中枢 —（1800根内无）"
+        swing_txt = (f'{it["swing_low"]:.2f}→{it["swing_high"]:.2f} · {it["swing_bars"]}根'
+                     if it.get("swing_low") is not None else "无有效 30min 摆动")
+        area_t = "-" if it["area"] is None else f'{it["area"]:.1f}'
+        dif_t = "-" if it["dif"] is None else f'{it["dif"]:.2f}'
+        area_prev_t = "-" if it.get("area_prev") is None else f'{it["area_prev"]:.1f}'
+        dif_prev_t = "-" if it.get("dif_prev") is None else f'{it["dif_prev"]:.2f}'
+        mom_extra = "（进行中）" if it.get("mom_ongoing") else ""
         rows += f"""
 <tr>
   <td class="name">{it["name"]}<small>{it["code"]} · {it["close"]:.2f} · 5日 {it["chg5"]:+.2f}%</small></td>
   <td><span class="{cls_phase(it["phase"])}"><b>{it["phase"]}</b></span><br>
       <span class="dim">高 {arrows(it["up_highs"])}<br>低 {arrows(it["down_lows"])}<br>MA20 {((it["close"]/it["ma20"]-1)*100):+.2f}% / MA60 {((it["close"]/it["ma60"]-1)*100):+.2f}%</span></td>
   <td><span class="{cls_pos(it["zs_pos"])}"><b>{it["zs_pos"]}</b></span><br>
-      <span class="dim">中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}{down_txt}<br>当前 {it["current_bi"]}<br>上一笔下<br>{it["last_bi"]}<br>面积 {it["area"] if it["area"] is not None else "-"} · DIF {it["dif"] if it["dif"] is not None else "-"}<br><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span></span></td>
-  <td><span class="dim">{it["swing_low"]:.0f}→{it["swing_high"]:.0f}</span><br>
+      <span class="dim">中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}{down_txt}<br>当前 {it["current_bi"]}<br>动能对比 {it.get("mom_bi", "")} · 前 {it.get("mom_prev_bi", "")}<br>面积 {area_t}（{it.get("area_n", 0)}柱）· DIF {dif_t}<br>前笔 面积 {area_prev_t}（{it.get("area_prev_n", 0)}柱）· DIF {dif_prev_t}<br><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span>{mom_extra}</span></td>
+  <td><span class="dim">{swing_txt}</span><br>
       <span class="dim">{fib}</span></td>
   <td><b>{it["action"]}</b></td>
 </tr>"""
 
     mcards = ""
     for it in data["indices"]:
-        fib = " / ".join(f'{k}={v:.1f}' for k, v in it["fib"].items())
+        fib = " / ".join(f'{k}={v:.2f}' for k, v in it["fib"].items()) if it["fib"] else "—"
         d = it.get("down") or {}
-        down_txt = ("下中枢 %.2f-%.2f" % (d["zd"], d["zg"])) if d else "下中枢 —"
+        down_txt = ("下中枢 %.2f-%.2f%s" %
+                    (d["zd"], d["zg"], "（现价在内）" if d.get("in") else "")) if d else "下中枢 —（1800根内无）"
+        swing_txt = (f'{it["swing_low"]:.2f}→{it["swing_high"]:.2f} · {it["swing_bars"]}根'
+                     if it.get("swing_low") is not None else "无有效 30min 摆动")
+        area_t = "-" if it["area"] is None else f'{it["area"]:.1f}'
+        dif_t = "-" if it["dif"] is None else f'{it["dif"]:.2f}'
+        area_prev_t = "-" if it.get("area_prev") is None else f'{it["area_prev"]:.1f}'
+        dif_prev_t = "-" if it.get("dif_prev") is None else f'{it["dif_prev"]:.2f}'
+        mom_extra = "（进行中）" if it.get("mom_ongoing") else ""
         mcards += f"""
 <div class="m-card">
   <div class="m-head"><b>{it["name"]}</b><span>{it["code"]} · {it["close"]:.2f} · 5日 {it["chg5"]:+.2f}%</span></div>
@@ -609,13 +672,13 @@ def render(data):
   <details>
     <summary>明细（道氏 / 缠论 / 斐波那契）</summary>
     <div class="m-row"><span>道氏</span><div>高 {arrows(it["up_highs"])}<br>低 {arrows(it["down_lows"])}<br>MA20 {((it["close"]/it["ma20"]-1)*100):+.2f}% / MA60 {((it["close"]/it["ma60"]-1)*100):+.2f}%</div></div>
-    <div class="m-row"><span>缠论</span><div>中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}<br>{down_txt}<br>当前 {it["current_bi"]}<br>上一笔下 {it["last_bi"]}<br>面积 {it["area"] if it["area"] is not None else "-"} · DIF {it["dif"] if it["dif"] is not None else "-"}</div></div>
-    <div class="m-row"><span>斐波那契</span><div>{it["swing_low"]:.0f}→{it["swing_high"]:.0f}<br>{fib}</div></div>
+    <div class="m-row"><span>缠论</span><div>中枢 {it["zs_zd"]:.2f}-{it["zs_zg"]:.2f}<br>{down_txt}<br>当前 {it["current_bi"]}<br>动能对比 {it.get("mom_bi", "")} · 前 {it.get("mom_prev_bi", "")}<br>面积 {area_t}（{it.get("area_n", 0)}柱）· DIF {dif_t}<br>前笔 面积 {area_prev_t}（{it.get("area_prev_n", 0)}柱）· DIF {dif_prev_t}<br><span class="{cls_mom(it["momentum"])}">{it["momentum"]}</span>{mom_extra}</div></div>
+    <div class="m-row"><span>斐波那契</span><div>{swing_txt}<br>{fib}</div></div>
   </details>
 </div>"""
 
-    badge_cls = "today" if data["is_today"] else "stale"
-    badge_text = "今日数据" if data["is_today"] else f'数据日期 {data["data_date"]}（今日未收盘/非交易日）'
+    # 2026-12-27：不再用生成日算“今日数据”徽标——静态页在周末会继续写“今日数据”。
+    badge_text = f'数据截至 {data["data_date"]} 收盘'
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -630,10 +693,11 @@ def render(data):
   <header>
     <div>
       <h1>三层速览 <span class="sub">大盘与双创</span></h1>
-      <div class="meta">数据日期 <b>{data["data_date"]}</b> · 生成 {data["generated_at"]} · 相对强弱 {(" > ".join(data["rank"]))}</div>
+      <div class="meta">数据日期 <b>{data["data_date"]}</b> · 生成 {data["generated_at"]} · 5日涨跌 {(" > ".join(data["rank"]))}</div>
     </div>
     <div class="hdr-right">
-      <div class="badge {badge_cls}">{badge_text}</div>
+      <a class="refresh" href="index.html">← 主看板（决策行）</a>
+      <div class="badge">{badge_text}</div>
     </div>
   </header>
 
@@ -651,9 +715,9 @@ def render(data):
   <section class="mobile-cards">{mcards}</section>
 
   <section class="env"><b>环境</b> {data["env"]}</section>
-  <section class="method"><b>方法</b> 道氏：日线高低点序列（高点/低点是否抬高）；缠论：30min 笔中枢 + 最后下笔 MACD 面积/DIF，<b>下中枢</b>=按时间最近、完全在现价下方的 30min 中枢（跌破问「看哪个中枢」就答这一条）；斐波那契：30min 本轮摆动回撤位；波浪计数不清晰时不作信号。</section>
+  <section class="method"><b>方法</b> 道氏：日线高低点序列（高点/低点是否抬高）。缠论：30min 笔中枢 + 当前同向下笔（末端延伸到新低）的 MACD 对比——面积按笔长归一、同号柱 &lt;3 根标「样本不足」，不是没背驰；<b>下中枢</b>=按时间最近、上沿低于现价的已走完 30min 中枢；现价已回更早中枢内时也取该中枢并标（现价在内）。只查已取的 1800 根 30min（约 11 个月），找不到就写 —。斐波那契：最近一段低→高、至少 8 根 30min K 且摆幅 ≥1% 的摆动（近 160 根不够再放宽到 320 根），没有合格摆动就不硬造 fib 位。可执行触发/失效/仓位以主看板的「决策行」为准。</section>
 
-  <footer>数据源：新浪财经日线/30min（腾讯兜底，与主看板同源同窗口）· 引擎：chan_core（包含处理→分型→笔→笔中枢→MACD）· 每交易日 15:35/15:45 自动更新（chan 看板）· 仅供参考，不构成投资建议。</footer>
+  <footer>数据源：新浪财经日线/30min（腾讯兜底，与主看板同源同窗口）· 引擎：chan_core（包含处理→分型→笔→笔中枢→MACD）+ 主看板 legs 动能口径 · 每交易日收盘后自动更新 · 仅供参考，不构成投资建议。</footer>
 </div>
 </body>
 </html>"""
@@ -680,32 +744,50 @@ def inject_link():
         print("link anchor not found; skip")
 
 
+def mark_stale(msg):
+    """更新失败时在旧页顶部打可见横幅，避免静默把旧数据当新数据。"""
+    p = OUT / "three-layer.html"
+    if not p.exists():
+        return
+    h = p.read_text(encoding="utf-8")
+    h = re.sub(r'<div id="tl-stale"[^>]*>.*?</div>\s*', '', h, flags=re.S)
+    m = re.search(r'数据日期 <b>([^<]+)</b>', h)
+    ds = m.group(1) if m else "未知"
+    banner = (
+        '<div id="tl-stale" style="margin:12px 0;padding:10px 14px;border:1px solid #d89614;'
+        'background:rgba(216,150,20,.12);border-radius:8px;font-size:13px;line-height:1.7">'
+        f'⚠ 本次三层速览未更新，下面仍是 <b>{html_escape(ds)}</b> 的旧数据，请以主看板为准。'
+        f'<span style="color:#8b98a5">{html_escape(msg)}</span></div>'
+    )
+    anchor = '<div class="wrap">'
+    if anchor in h:
+        p.write_text(h.replace(anchor, anchor + "\n" + banner, 1), encoding="utf-8")
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
     def L(msg):
         print(f"[{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}] {msg}")
 
-    now = datetime.now(TZ)
-    mdate = U.market_date()
-    if (mdate == now.strftime("%Y-%m-%d") and now.strftime("%H%M") < "1505"
-            and os.environ.get("CHAN_ALLOW_INTRADAY") != "1"):
-        L("未收盘，跳过三层页")
-        return
-
     try:
+        now = datetime.now(TZ)
+        mdate = U.market_date()
+        if not mdate:
+            # 旧版在 mdate=None 时直接放过日期校验（fail-open），可把昨天的页当今天发。
+            raise RuntimeError("market_date() 为空，无法确认交易日，拒绝发布")
+        if (mdate == now.strftime("%Y-%m-%d") and now.strftime("%H%M") < "1505"
+                and os.environ.get("CHAN_ALLOW_INTRADAY") != "1"):
+            L("未收盘，跳过三层页")
+            return
         idxs = []
         for sym, name in INDICES:
             L(f"fetch {sym} {name}")
             idxs.append(compute(sym, name))
         dates = sorted({it["data_date"] for it in idxs})
-        if len(dates) != 1 or (mdate and dates[0] != mdate):
-            L(f"四指数日期不一致或落后：{dates} / mdate {mdate}，跳过三层页")
-            return
+        if len(dates) != 1 or dates[0] != mdate:
+            raise RuntimeError(f"四指数日期不一致或落后：{dates} / mdate {mdate}")
         data = build({"indices": idxs})
-        if mdate and data["data_date"] < mdate:
-            L(f"日线数据 {data['data_date']} 落后 {mdate}，跳过三层页")
-            return
         tmp = OUT / "three_layer.json.tmp"
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, OUT / "three_layer.json")
@@ -716,8 +798,13 @@ def main():
         L(f"OK data_date={data['data_date']} today={data['is_today']}")
         inject_link()
     except Exception as e:  # noqa: BLE001
-        # 新页面失败不影响主看板发布；日志里留完整原因
+        # 新页面失败不阻塞主看板发布；但必须把旧页打上可见的 stale 横幅，不能静默续挂。
         L(f"THREE_LAYER_FAIL {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        print("::error title=three-layer failed::" + str(e)[:200].replace("\n", " "))
+        try:
+            mark_stale(f"{type(e).__name__}: {str(e)[:120]}")
+        except Exception:  # noqa: BLE001
+            L("MARK_STALE_FAIL " + traceback.format_exc())
 
 
 if __name__ == "__main__":
