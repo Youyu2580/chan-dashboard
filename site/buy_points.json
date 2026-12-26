@@ -27,7 +27,10 @@
    "start": "2026-12-08",
    "end": "2026-12-23"
   },
-  "b1": null,
+  "b1": {
+   "price": 2155.01,
+   "date": "2026-11-26"
+  },
   "b2": null,
   "b3": {
    "status": "waiting_break",
