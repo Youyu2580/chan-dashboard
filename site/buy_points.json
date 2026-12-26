@@ -10,7 +10,10 @@
    "price": 3455.04,
    "date": "2026-11-26"
   },
-  "b2": null,
+  "b2": {
+   "price": 3555.59,
+   "date": "2026-12-25"
+  },
   "b3": {
    "status": "waiting_break",
    "zg": 3627.82,
@@ -38,7 +41,8 @@
    "zg": 2361.26,
    "price": null,
    "date": null
-  }
+  },
+  "close": 2189.33
  },
  "sh000688": {
   "zs_cur": {
