@@ -1923,10 +1923,19 @@ def main():
             pass
     mdate = market_date()
     today = now.strftime("%Y-%m-%d")
-    if (mdate == today and now.strftime("%H%M") < "1505"
+    hhmm = now.strftime("%H%M")
+    if (mdate == today and hhmm < "1505"
             and os.environ.get("CHAN_ALLOW_INTRADAY") != "1"):
         print("未收盘（%s），本轮不发布，保留上一版；15:05 后再跑。"
               % now.strftime("%H:%M"), file=sys.stderr)
+        return
+    # 2026-12-27：盘后必须确认快照日期就是今天。旧逻辑的 want 来自同一份快照：
+    # 15:05 后若快照和日线一起停在 T-1，last==want → lag=0 会被放行；
+    # 15:45 已发今天、18:45 数据源再退到 T-1 时，还会用昨天覆盖今天。
+    # 15:05 后 mdate != today 直接跳过（节假日也一样，本来没新数据）。
+    if hhmm >= "1505" and mdate != today and os.environ.get("CHAN_ALLOW_STALE") != "1":
+        print("快照日期 %s 不是今天 %s（数据源未更新或今天非交易日），本轮不发布，保留上一版。"
+              % (mdate or "无", today), file=sys.stderr)
         return
 
     hpath = os.path.join(SITE, "history.json")
