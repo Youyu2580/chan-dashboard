@@ -358,7 +358,11 @@ def zs_stability(bars, k=3, mode="endpoint", max_bi=9):
             rows.append({"back": back, "new": False, "dzd": round(z["zd"] - z0["zd"], 2),
                          "dzg": round(z["zg"] - z0["zg"], 2), "start": z["start"][:10]})
     drift = max([max(abs(r["dzd"] or 0), abs(r["dzg"] or 0)) for r in rows] or [0])
-    return {"rows": rows, "drift": round(drift, 2), "unstable": drift > 5,
+    # 2026-12-27：「最后一个中枢整体换段」时 dzd/dzg 是 None，旧版 drift 记 0、
+    # unstable=False，而渲染又只在 unstable 或 bars_since_end==0 时显示——恰好在
+    # 最该提醒“中枢已被替换”的时候把整块藏掉。有 new 行就必须显示。
+    switched = any(r.get("new") for r in rows)
+    return {"rows": rows, "drift": round(drift, 2), "unstable": drift > 5 or switched,
             "zd": round(z0["zd"], 2), "zg": round(z0["zg"], 2),
             "end": z0["end"][:10], "bars_since_end": max(0, len(bars) - 1 - z0["end_oi"])}
 
@@ -431,18 +435,27 @@ def upgrade_state(m5, m30):
                   "note": ("起点 %.2f（%s）还没有向上笔" % (lo, lo_date[:16])) if not ups
                           else ("已走出，高点 %.2f" % ups[0]["e"]["price"])})
     need = ups[0]["e"]["price"] if ups else None
-    steps.append({"name": "5min 向上段", "ok": bool(len(ups) >= 2 and ups[-1]["e"]["price"] > ups[0]["e"]["price"]),
-                  "note": ("需再破 %.2f" % need) if need else "—"})
-    steps.append({"name": "回踩不破", "ok": bool(dns and dns[-1]["ext"] > lo),
-                  "note": ("回踩 %.2f，起点 %.2f" % (dns[-1]["ext"], lo)) if dns else "尚未回踩"})
+    # 2026-12-27：四关必须按序。旧版把 4 个条件分别记 ok 再相加，出现过
+    # 「向上段未过、回踩不破却已过」→ done=2/3 的假进度；后面的关不过，前面白算。
+    ok2 = bool(len(ups) >= 2 and ups[-1]["e"]["price"] > ups[0]["e"]["price"])
+    steps.append({"name": "5min 向上段", "ok": ok2,
+                  "note": (("已破 %.2f" if ok2 else "需再破 %.2f") % need) if need else "—"})
+    ok3 = bool(ok2 and dns and dns[-1]["ext"] > lo)
+    note3 = ("回踩 %.2f，起点 %.2f" % (dns[-1]["ext"], lo)) if dns else "尚未回踩"
+    if not ok2 and dns and dns[-1]["ext"] > lo:
+        note3 += "（前序 5min 向上段未过）"
+    steps.append({"name": "回踩不破", "ok": ok3,
+                  "note": note3})
     ok4, n4 = False, "30min 尚未出现新中枢"
     if m30 and m30.get("zs"):
         z = m30["zs"][-1]
         # 必须是"起点之后形成的、且价格站住下沿"的 30min 中枢，才算级别升级
-        ok4 = z["start"] >= lo_date and close >= z["zd"]
+        ok4 = ok3 and z["start"] >= lo_date and close >= z["zd"]
         n4 = "30min 中枢 %.2f~%.2f（%s 起）%s" % (
             z["zd"], z["zg"], z["start"][:10],
             "" if z["start"] >= lo_date else "，但早于本次起点")
+        if not ok3 and z["start"] >= lo_date and close >= z["zd"]:
+            n4 += "；前序关未过"
     steps.append({"name": "30min 中枢", "ok": ok4, "note": n4})
     return {"lo": round(lo, 2), "lo_date": lo_date, "steps": steps,
             "done": sum(1 for s in steps if s["ok"])}
@@ -707,7 +720,10 @@ def buy_state(m30, m5, close):
     if not b1:
         return {"zs_cur": zs_cur, "b1": None, "b2": None,
                 "b3": {"status": "waiting_break", "zd": zs_cur["zd"], "zg": zs_cur["zg"],
-                       "price": None, "date": None}}
+                       "price": None, "date": None},
+                # 2026-12-27：早退也必须带 close。merge_buy_state 靠它判断旧一买
+                # 是否被跌破；缺 close 会被当 0，旧 b1 被错误清掉（创业板 12-25）。
+                "close": round(close, 2)}
 
     zg, zd = zs_cur["zg"], zs_cur["zd"]
     b3 = {"status": "waiting_break", "zg": zg, "zd": zd, "price": None, "date": None}
@@ -742,13 +758,18 @@ def merge_buy_state(bp, old):
     if o1 and o1.get("price"):
         if close >= o1["price"]:
             bp["b1"] = o1
-            if o2 and o2.get("price") and close >= o2["price"]:
-                bp["b2"] = o2
-            else:
-                bp["b2"] = None
+            if o2 and o2.get("price"):
+                # 旧二买只在收盘跌破时作废；旧二买为空时不能把当天新算出的 b2
+                # 抹成 None（旧版 else 无条件置 None，二买一旦失效就再也写不进来）。
+                bp["b2"] = o2 if close >= o2["price"] else None
         # 收盘跌破一买：旧一买作废，用本次新算的结果
-    if ob.get("b3", {}).get("status") == "done" and close >= ob["b3"].get("zg", 1e9):
-        bp["b3"] = ob["b3"]
+    # 三买旧值只在“同一个 30min 中枢”内沿用；中枢换了（zg/zd 变了）旧的三买
+    # 不能挂在新中枢头上（重放过：11-30 的旧 b3.done 一直残留到 12-22）。
+    ob3 = ob.get("b3") or {}
+    cur = bp.get("zs_cur") or {}
+    if (ob3.get("status") == "done" and close >= ob3.get("zg", 1e9)
+            and ob3.get("zg") == cur.get("zg") and ob3.get("zd") == cur.get("zd")):
+        bp["b3"] = ob3
     return bp
 
 
@@ -921,6 +942,8 @@ def verdict_of(j):
             fixed.append("30min 一买 %.2f（%s）已过" % (b1["price"], b1["date"]))
         if b2:
             fixed.append("30min 二买 %.2f（%s）已过" % (b2["price"], b2["date"]))
+        if b3.get("status") == "done" and b3.get("price"):
+            fixed.append("30min 三买 %.2f（%s）已确认" % (b3["price"], b3.get("date") or ""))
         fixed_s = "；".join(fixed) or "30min 一买尚未确认"
         inv = (round(b2["price"], 2) if (b2 and b2.get("price") and b2["price"] < close)
                else round(zd * 0.997, 2))
@@ -929,19 +952,34 @@ def verdict_of(j):
             zs_all = j.get("m30_zs") or []
             low = _lower_zone(close, zs_all)
             held = None if low else _zone_containing(close, zs_all)
-            inv2 = _below_level(j, round(held["zd"], 2)) if held else None
             if low:
                 sup = round(low["zg"], 2)
                 inv2 = round(low["zd"], 2)
                 sup_txt = "下方承接 %.2f / 失效 %.2f" % (sup, inv2)
                 btail = "先看下方 %.2f" % sup
-            elif held and inv2:
+            elif held:
                 # 2026-12-27：已经跌进更早的中枢内部，下一道看该中枢下沿。
                 # 旧版在这里把 low=None 兜底成 zd，造成「跌破 3606.47，看 3606.47」。
+                # 这里下沿就是防守位（跌破就走坏），不能把失效位再退到 3455.04：
+                # 那等于让原来“破 3565.59 走坏”的规则临阵放宽 110 点。
                 sup = round(held["zd"], 2)
-                sup_txt = "已进入下方 30min 中枢 %.2f~%.2f，下沿 %.2f / 失效 %.2f" % (
-                    held["zd"], held["zg"], sup, inv2)
-                btail = "已进入下方 %.2f~%.2f，看下沿 %.2f" % (held["zd"], held["zg"], sup)
+                below = _below_level(j, sup)
+                act = "跌破 %.2f，已进下方 %.2f~%.2f 中枢" % (zd, held["zd"], held["zg"])
+                ttl = "跌破当日中枢 %.2f，看 %.2f" % (zd, sup)
+                size = "空仓等；%.2f 不破再谈，收盘破 %.2f 走坏" % (sup, sup)
+                sup_txt = "已进入下方 30min 中枢 %.2f~%.2f，下沿 %.2f 跌破就走坏" % (
+                    held["zd"], held["zg"], sup)
+                call = "；".join([fixed_s, zs_txt + " 已跌破（%s）" % sup_txt])
+                v = mk("30min", "idle", act, ttl, call, size, None,
+                       "跌破当日中枢下沿", inv=sup, addz=None)
+                v["add_zone"] = None   # 已在中枢内部，不设“回踩加仓位”；下沿只是防守位
+                v["say"] = ("跌破当日中枢下沿 %.2f，已进入下方 30min 中枢 %.2f~%.2f；"
+                            "下沿 %.2f 跌破就走坏。" % (zd, held["zd"], held["zg"], sup))
+                v["watch"] = ("下方 30min 中枢 %.2f~%.2f（已进入）｜收盘破 %.2f 走坏%s"
+                              % (held["zd"], held["zg"], sup,
+                                 ("｜再破看 %.2f" % below) if below else ""))
+                v["note"] = fixed_s + "；跌破中枢下沿后已进入下方中枢；下沿是防守位，不是新的买点。"
+                return v
             else:
                 # 下方真的没有 30min 中枢了：不猜底，也不拿刚跌破的下沿冒充支撑。
                 act = "跌破 %.2f，下方无 30min 中枢承接" % zd
@@ -980,6 +1018,24 @@ def verdict_of(j):
                           % (zd, zg, zg, zd)
                           + ("；二买 %.2f 跌破则二买失效" % b2["price"] if b2 else ""))
             v["note"] = fixed_s + "；中枢内=盘整，不参与；等三买或等回踩下方中枢上沿。"
+            return v
+        if b3.get("status") == "done" and b3.get("price") and b3.get("zg") == zg:
+            # 2026-12-27：buy_state 已判三买（5min 回抽不破上沿），但旧 verdict 从不读
+            # b3.status，永远回“等回抽”、mk 的 buy 永远 False。三买已确认时要说人话。
+            ret = round(b3["price"], 2)
+            rd = b3.get("date") or ""
+            act = "可买：三买已确认（回抽 %.2f 不破 %.2f）" % (ret, zg)
+            ttl = "三买已确认：回抽 %.2f 不破 %.2f" % (ret, zg)
+            size = "首笔 1/3 仓；收盘跌回 %.2f 三买失效" % zg
+            call = "；".join([fixed_s, zs_txt + " 已站上；5min 回抽 %.2f（%s）不破上沿 %.2f，三买确认" % (
+                ret, rd, zg)])
+            v = mk("30min", "idle", act, ttl, call, size, zg, "三买确认", inv=inv, addz=zg)
+            v["say"] = "三买已确认：5min 回抽 %.2f 不破 %.2f，首笔可买 1/3；收盘跌回 %.2f 下方三买失效。" % (
+                ret, zg, zg)
+            v["achip"] = "A(30min) 三买已确认：5min 回抽 %.2f 不破 %.2f，首笔可买 1/3" % (ret, zg)
+            v["bchip"] = "B 三买失效条件：收盘跌回 %.2f 下方（原中枢上沿）" % zg
+            v["note"] = fixed_s + "；5min 回抽不破上沿，三买已确认，首笔 1/3 仓。"
+            v["buy"] = True
             return v
         act = "等 5min 回抽不破 %.2f 再加 1/3" % zg
         ttl = "站上 %.2f，等回抽确认三买" % zg
@@ -1564,6 +1620,14 @@ def render(j, level, m30, monthly, hist_rows, gen_at, bt, sym, chart):
     if _low:
         rows_sup.append(("30min 下方中枢上沿", round(_low["zg"], 2)))
         rows_sup.append(("30min 下方中枢下沿", round(_low["zd"], 2)))
+    else:
+        # 2026-12-27：已跌进更早的 30min 中枢内时，它也应有上下沿。
+        # 旧版 only _lower_zone → 12-23/24 的 3565.59~3585.22 在关键位列消失，
+        # 和当天“看 3565.59”的决策行不一致。
+        _held = _zone_containing(_c, j.get("m30_zs") or [])
+        if _held:
+            _side("30min 已进入中枢上沿", round(_held["zg"], 2))
+            _side("30min 已进入中枢下沿", round(_held["zd"], 2))
     rows_res.sort(key=lambda x: x[1])
     rows_sup.sort(key=lambda x: -x[1])
 
@@ -1849,9 +1913,24 @@ def main():
             continue
         m30_bars = get_30m(sym)
         m5_bars = get_5m(sym)
+        # 2026-12-27：m30/m5 缺失或没走到收盘（15:00）时不再静默降级。
+        # verdict_of 在没有 m30 时会掉进“已站上所有近期中枢”的兜底，能把 amber
+        # 写成“可持有”。和日线滞后一样：结构数据不齐就整轮不发布。
+        if len(m30_bars) <= 200 or len(m5_bars) <= 200:
+            print("skip", sym, "30m/5m no data", len(m30_bars), len(m5_bars), file=sys.stderr)
+            missing.append(sym)
+            continue
+        m30_last, m5_last = m30_bars[-1]["date"], m5_bars[-1]["date"]
+        if (m30_last[:10] != daily_bars[-1]["date"][:10]
+                or m5_last[:10] != daily_bars[-1]["date"][:10]
+                or m30_last[11:16] != "15:00" or m5_last[11:16] != "15:00"):
+            print("skip", sym, "30m/5m stale/incomplete", m30_last, m5_last,
+                  "daily", daily_bars[-1]["date"], file=sys.stderr)
+            missing.append(sym)
+            continue
         level = analyze(daily_bars, sym, mode="endpoint", max_bi=9)
-        m30 = analyze(m30_bars, sym) if len(m30_bars) > 200 else None
-        m5 = analyze(m5_bars, sym) if len(m5_bars) > 200 else None
+        m30 = analyze(m30_bars, sym)
+        m5 = analyze(m5_bars, sym)
         monthly = analyze(to_monthly(daily_bars), sym, mode="endpoint", max_bi=9)
         j = judge(level, m30, monthly, m5, bp_all.get(sym), mdate)
         if j.get("buy_points"):
