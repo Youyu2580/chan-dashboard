@@ -294,6 +294,16 @@ def compute(sym, name):
     below = [x for x in reversed(zsv) if float(x["zg"]) < price
              and (round(float(x["zd"]), 2), round(float(x["zg"]), 2)) != (round(zd, 2), round(zg, 2))]
     dlow = below[0] if below else None
+    if dlow is None:
+        # 2026-12-27：跌破当前中枢后可能已跌进更早的中枢内部（上证 12-23/24：
+        # 3565.59~3585.22）。旧条件只找 zg<price 的，匹配不到就显示“—”。
+        # 与主看板 _zone_containing 同口径：按时间倒序找包含现价的中枢。
+        for x in reversed(zsv):
+            if ((round(float(x["zd"]), 2), round(float(x["zg"]), 2))
+                    != (round(zd, 2), round(zg, 2))
+                    and float(x["zd"]) <= price <= float(x["zg"])):
+                dlow = x
+                break
     down = None
     if dlow:
         down = {"zd": round(float(dlow["zd"]), 2), "zg": round(float(dlow["zg"]), 2),
@@ -688,6 +698,10 @@ def main():
         for sym, name in INDICES:
             L(f"fetch {sym} {name}")
             idxs.append(compute(sym, name))
+        dates = sorted({it["data_date"] for it in idxs})
+        if len(dates) != 1 or (mdate and dates[0] != mdate):
+            L(f"四指数日期不一致或落后：{dates} / mdate {mdate}，跳过三层页")
+            return
         data = build({"indices": idxs})
         if mdate and data["data_date"] < mdate:
             L(f"日线数据 {data['data_date']} 落后 {mdate}，跳过三层页")
